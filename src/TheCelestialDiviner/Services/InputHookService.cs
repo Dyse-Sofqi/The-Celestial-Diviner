@@ -51,6 +51,77 @@ public sealed class InputHookService : IDisposable
     /// </summary>
     public static bool SuppressMouseHook { get; set; }
 
+    /// <summary>
+    /// 键盘事件统计（常开，待机零开销）：每 2 秒窗口汇总一条日志——物理事件按 VK 计数
+    /// （按下 / 抬起）、注入回环事件量、管线延迟超标数。仅在窗口内**有键盘活动且满足
+    /// 任一「值得关注」条件**时落日志（注入回环存在 / 有延迟超标 / 事件量达到活跃阈值），
+    /// 日常打字零日志。
+    /// 定位「物理按键在游戏里丢失」的分水岭——低级钩子是系统键盘输入链的一环：
+    /// 用户按了 D 而窗口统计里 D 的按下没涨 = 事件没到本钩子（丢在本钩子之前：
+    /// 驱动 / 更早的其他钩子）；涨了但游戏没响应 = 事件过了本钩子、丢在投递层
+    /// （更早安装的其他钩子吞掉 / 系统丢弃）或游戏侧。此前版本需 --diag-keys 手动开启，
+    /// 实测用户会忘——改为常开自动采集。
+    /// </summary>
+    private const int DiagActiveEventsThreshold = 40;   // 2 秒窗口 ≥40 键事件视为活跃输入（连发 / 游戏场景）
+
+    // 以下诊断字段仅钩子线程读写（回调单线程串行），无需同步。
+    private static readonly Dictionary<int, (int Down, int Up)> DiagPhysical = new();
+    private static int _diagEchoCount;
+    private static int _diagSlowCount;
+    private static int _diagFlushTick;
+
+    /// <summary>累计一个键盘事件到诊断窗口（钩子线程）。</summary>
+    private static void CountKeyboardEvent(int vk, bool down, bool isEcho, int latency)
+    {
+        if (isEcho) _diagEchoCount++;
+        else
+        {
+            var (d, u) = DiagPhysical.TryGetValue(vk, out var cur) ? cur : (0, 0);
+            DiagPhysical[vk] = down ? (d + 1, u) : (d, u + 1);
+        }
+        if (latency > 50) _diagSlowCount++;
+
+        var now = Environment.TickCount;
+        if (unchecked(now - _diagFlushTick) < 2000) return;
+        if (_diagFlushTick == 0) { _diagFlushTick = now; return; }   // 首个事件只定基准，不刷半窗数据
+        _diagFlushTick = now;
+        FlushKeyboardDiagnostics();
+    }
+
+    /// <summary>刷出诊断窗口：窗口内无值得关注的信号（低事件量 + 无回环 + 无延迟超标）直接
+    /// 丢弃不落日志——日常打字 / 偶发按键零输出。</summary>
+    private static void FlushKeyboardDiagnostics()
+    {
+        try
+        {
+            var total = DiagPhysical.Sum(kv => kv.Value.Down + kv.Value.Up);
+            if (total < DiagActiveEventsThreshold && _diagEchoCount == 0 && _diagSlowCount == 0)
+            {
+                DiagPhysical.Clear();
+                _diagEchoCount = 0;
+                _diagSlowCount = 0;
+                return;
+            }
+            var detail = string.Join(" ", DiagPhysical
+                .OrderByDescending(kv => kv.Value.Down + kv.Value.Up)
+                .Select(kv => $"{InputNameMapper.GetSourceName(new InputSource
+                {
+                    Kind = InputKind.Keyboard,
+                    VirtualKey = kv.Key
+                })}↓{kv.Value.Down}↑{kv.Value.Up}"));
+            Logger.Info($"键盘诊断[2s]：物理按下 {DiagPhysical.Sum(kv => kv.Value.Down)} / 抬起 {DiagPhysical.Sum(kv => kv.Value.Up)}"
+                        + $" · 注入回环 {_diagEchoCount} · 管线延迟>50ms {_diagSlowCount}"
+                        + (detail.Length > 0 ? $"；{detail}" : ""));
+            DiagPhysical.Clear();
+            _diagEchoCount = 0;
+            _diagSlowCount = 0;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"键盘诊断汇总失败：{ex.Message}");
+        }
+    }
+
     /// <summary>键盘输入源按下（键盘按下 / 鼠标按下 / 滚轮滚动）。</summary>
     public event Action<InputSource>? SourceDown;
 
@@ -322,8 +393,10 @@ public sealed class InputHookService : IDisposable
                         // 物理级驱动模式（DD / Interception）：注入回环与物理输入在系统层不可区分
                         // （无 INJECTED 标记、设备归因相同），按注入时间线消除回环，
                         // 防止任务目标键再触发注册源造成 Toggle 被回环关断 / Hold 被打断。
-                        if (InputSimulatorService.IsPhysicalInjectionMode &&
-                            EchoGuard.TryConsume((int)info.vkCode, isDown, unchecked((int)info.time)))
+                        var isEcho = InputSimulatorService.IsPhysicalInjectionMode &&
+                                     EchoGuard.TryConsume((int)info.vkCode, isDown, unchecked((int)info.time));
+                        CountKeyboardEvent((int)info.vkCode, isDown, isEcho, latency);
+                        if (isEcho)
                         {
                             return NativeMethods.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
                         }

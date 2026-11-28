@@ -111,6 +111,8 @@ public partial class App : Application
         //   --no-overlay    → 不创建键帽悬浮层（含渲染时钟激励器）
         //   --no-dd         → 不加载 DD 驱动（判断是否 DD 内核驱动引入拖动延迟）
         //   --no-intercept  → 不加载 Interception 驱动（同上，针对第二条注入路线）
+        // 键盘事件统计（键盘诊断[2s] 日志）为常开自动采集：仅在活跃输入时落日志
+        // （连发 / 游戏场景），日常打字零输出，无需任何开关。
         var args = Environment.GetCommandLineArgs();
         if (args.Any(a => string.Equals(a, "--no-mouse-hook", StringComparison.OrdinalIgnoreCase)))
             InputHookService.SuppressMouseHook = true;

@@ -37,6 +37,14 @@ public enum SoundCue
 /// 声音，且 MediaPlayer 复用同一实例在播放中被关闭后 WMP 会残留状态、下次 Open 报 0xC00D11B1
 /// 后再无声）；换源时换**全新 MediaPlayer 实例**；MediaFailed 自动重试一次，播放前再自愈一次。
 /// </para>
+/// <para>
+/// 失败上报（补齐“文件在、音量正常却无声”的最后一段静默路）：装载 / 媒体 / 播放三级失败
+/// 都带错误码（<see cref="VoiceError"/>，VC-01~03）对外上报——试听失败 <see cref="PreviewFailed"/>
+/// 由语音设置窗口弹窗（用户主动操作，允许模态），运行时失败 <see cref="CueFailed"/> 只进
+/// 事件日志与警示条（游戏中弹模态窗会打断操作）；系统侧的“必无声”问题（Media Foundation
+/// 缺失 / 无输出设备）由 <see cref="MediaFoundationAvailable"/> 与 waveOut 设备数在启动自检
+/// 直接定责（VC-06 / VC-07）。
+/// </para>
 /// </summary>
 public sealed class SoundCueService
 {
@@ -46,12 +54,12 @@ public sealed class SoundCueService
     private static readonly Uri MoWenDivinerStartCueUri =
         new("pack://application:,,,/Resources/Sounds/MoWenDivinerStartVoice.wav");
 
-    private readonly Cue _start = new("启动");
-    private readonly Cue _stop = new("停止");
-    private readonly Cue _divinerStart = new("衍天高手启动");
-    private readonly Cue _mowenDivinerStart = new("莫问糕手启动");
-    private readonly Cue _cycle = new("切换");
-    private readonly Cue _preview = new("试听");   // 试听专用（可播当前主题之外的主题方案音频）
+    private readonly Cue _start;
+    private readonly Cue _stop;
+    private readonly Cue _divinerStart;
+    private readonly Cue _mowenDivinerStart;
+    private readonly Cue _cycle;
+    private readonly Cue _preview;   // 试听专用（可播当前主题之外的主题方案音频；失败即时弹窗上报，不自动重试）
 
     // 主题启动变体（内嵌资源解包到临时目录后的文件 URI；不可自定义，恒为内嵌）。
     private Uri? _defaultDivinerStart;
@@ -71,6 +79,53 @@ public sealed class SoundCueService
     private bool _moWenActive;
 
     private double _volume = Constants.DefaultSoundVolume / 100.0;
+
+    /// <summary>试听装载 / 播放失败（用户主动操作，允许即时模态上报——语音设置窗口订阅后弹窗）。</summary>
+    public event Action<VoiceError>? PreviewFailed;
+
+    /// <summary>运行时语音失败（开关 / 切换音）。可能发生在游戏进行中，**不做模态弹窗**：
+    /// 由语音设置警示条（本次运行最近一条）与日志呈现，避免打断操作。</summary>
+    public event Action<VoiceError>? CueFailed;
+
+    /// <summary>本次运行最近一次语音错误（语音设置警示条呈现；null = 尚无）。</summary>
+    public VoiceError? LastError { get; private set; }
+
+    private VoiceError? _lastCueError;   // CueFailed 去重基准（按错误内容判等，Time 不参与比较）
+
+    /// <summary>试听失败上报：一律透传（“每次试听点击至多弹一个窗”的节奏由窗口侧控制）。</summary>
+    private void RaisePreview(VoiceError? error)
+    {
+        if (error is null) return;
+        LastError = error;
+        PreviewFailed?.Invoke(error);
+    }
+
+    /// <summary>运行时失败上报：同一错误连续触发只报一次（按住热键自动重复 / 反复开关时不刷屏）；
+    /// 装载成功（error = null）清掉去重基准——此后再失败仍会重新上报。</summary>
+    private void RaiseCue(VoiceError? error)
+    {
+        if (error is null)
+        {
+            _lastCueError = null;
+            return;
+        }
+        LastError = error;
+        if (error.Equals(_lastCueError)) return;
+        _lastCueError = error;
+        CueFailed?.Invoke(error);
+    }
+
+    /// <summary>Media Foundation 存在性探测的缓存结果（进程内只探一次；Lazy 保证并发安全）。</summary>
+    private static readonly Lazy<bool> MFAvailableLazy = new(() =>
+    {
+        try { return NativeMethods.LoadLibrary("mfplat.dll") != IntPtr.Zero; }
+        catch { return true; }   // 探测本身出错按“可用”处理：宁可漏报，不误报挡住正常环境
+    });
+
+    /// <summary>Windows 媒体组件（Media Foundation）是否可用——WPF MediaPlayer 的底层管线。
+    /// N 版未装「媒体功能包」/ 精简系统缺失时为 false：此时所有语音（含试听）必然无声，
+    /// 启动自检直接弹窗写明（VC-06），不再让用户按「音量 / 文件缺失」方向白排查。</summary>
+    public static bool MediaFoundationAvailable => MFAvailableLazy.Value;
 
     /// <summary>自定义语音目录：导入的音频复制到此处，配置只记录文件名。</summary>
     public static string SoundsDir => Path.Combine(
@@ -116,6 +171,15 @@ public sealed class SoundCueService
 
     public SoundCueService()
     {
+        // 通道构造（失败上报经实例方法接线，字段初始化器不能引用实例成员）：
+        // 运行时用途 → RaiseCue（去重后进事件日志 / 警示条），试听 → RaisePreview（即时弹窗，不自动重试）。
+        _start = new Cue("启动", RaiseCue);
+        _stop = new Cue("停止", RaiseCue);
+        _divinerStart = new Cue("衍天高手启动", RaiseCue);
+        _mowenDivinerStart = new Cue("莫问糕手启动", RaiseCue);
+        _cycle = new Cue("切换", RaiseCue);
+        _preview = new Cue("试听", RaisePreview, allowRetry: false);
+
         try
         {
             var dir = Path.Combine(Path.GetTempPath(), Constants.AppFolderName);
@@ -403,6 +467,7 @@ public sealed class SoundCueService
     {
         try
         {
+            if (cue.Source is null) return;   // 该用途静音中（配套 / 自定义文件缺失）：静默跳过，缺失原因装载时已留痕
             cue.EnsureReady();               // 装载失败过（WMP 偶发）→ 就地重装，避免该用途此后永久静音
             cue.Player.Position = TimeSpan.Zero; // 连续触发时从头重播
             cue.Player.Volume = _volume;
@@ -411,33 +476,40 @@ public sealed class SoundCueService
         catch (Exception ex)
         {
             Logger.Error("提示语音播放失败。", ex);
+            cue.Notify(VoiceCodes.PlayFailed, ex);
         }
     }
 
     /// <summary>
     /// 单个提示音通道：持有播放器与当前装载源。
     /// 三条约束（均由 0xC00D11B1 静音问题倒推）：
-    /// 1) 同源且已就绪 → 不重装（ApplyTheme 每次切方案都会整套调用，无谓重装会打断正在播的声音）；
+    /// 1) 同源且已就绪 → 不重装（ApplyTheme 每次切方案都会整套调用，无谓重装会打断正在播放的声音）；
     /// 2) 换源 → 换全新 MediaPlayer 实例（复用实例在播放中被 Stop/Close 后，WMP 内部会话残留，
     ///    下次 Open 可能报 0xC00D11B1 且此后静默无声，只有重建实例才能恢复）；
     /// 3) 装载失败 → 250ms 后自动重试一次；播放前若仍处失败态再自愈一次。
+    /// 失败（VC-01 装载 / VC-02 媒体 / VC-03 播放）经 <see cref="_report"/> 上报：
+    /// null = 装载成功（兼作运行时错误的去重复位）。
     /// </summary>
     private sealed class Cue
     {
         private readonly string _label;
+        private readonly Action<VoiceError?> _report;
+        private readonly bool _allowRetry;   // MediaFailed 后是否自动重试（试听不重试：失败即时弹窗，再点一次即手动重试，避免“弹窗说失败、声音却响”的矛盾）
         private MediaPlayer _player = new();
         private int _retries;
 
-        public Cue(string label)
+        public Cue(string label, Action<VoiceError?> report, bool allowRetry = true)
         {
             _label = label;
+            _report = report;
+            _allowRetry = allowRetry;
             Attach();
         }
 
         public MediaPlayer Player => _player;
 
-        /// <summary>当前装载源（null = 静音 / 未装载）。</summary>
-        private Uri? Source { get; set; }
+        /// <summary>当前装载源（null = 静音 / 未装载；Service.Play 据此跳过静音用途）。</summary>
+        internal Uri? Source { get; set; }
 
         /// <summary>是否已成功装载并可播放（MediaOpened 置真，MediaFailed 置假）。</summary>
         private bool Ready { get; set; }
@@ -497,8 +569,14 @@ public sealed class SoundCueService
             {
                 Failed = true;
                 Logger.Error($"{_label}提示音装载失败。", ex);
+                _report(new VoiceError(VoiceCodes.LoadFailed, $"{_label}·装载",
+                    ExceptionText.Describe(ex), ex.HResult));
             }
         }
+
+        /// <summary>播放阶段失败（Service.Play 捕获后经此上报）。</summary>
+        public void Notify(string code, Exception ex) =>
+            _report(new VoiceError(code, $"{_label}·播放", ExceptionText.Describe(ex), ex.HResult));
 
         private void Attach()
         {
@@ -517,6 +595,7 @@ public sealed class SoundCueService
             Ready = true;
             Failed = false;
             _retries = 0;
+            _report(null);   // 装载成功：清掉运行时错误的去重基准（此后再失败仍会重新上报）
         }
 
         private void OnMediaFailed(object? sender, ExceptionEventArgs e)
@@ -524,9 +603,12 @@ public sealed class SoundCueService
             Logger.Error($"{_label}提示音加载失败。", e.ErrorException);
             Ready = false;
             Failed = true;
+            _report(new VoiceError(VoiceCodes.MediaFailed, $"{_label}·媒体",
+                ExceptionText.Describe(e.ErrorException), e.ErrorException.HResult));
 
             // 偶发失败（WMP 会话冲突等）：250ms 后重试一次，成功即恢复，不必等下次 ApplyTheme。
-            if (Source is null || _retries >= 1) return;
+            // 试听不自动重试（_allowRetry = false）：失败即时弹窗，再点一次试听即手动重试。
+            if (!_allowRetry || Source is null || _retries >= 1) return;
             _retries++;
             var uri = Source;
             var dispatcher = Application.Current?.Dispatcher;

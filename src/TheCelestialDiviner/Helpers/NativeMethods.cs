@@ -25,6 +25,14 @@ public static class NativeMethods
     [DllImport("winmm.dll")]
     public static extern int waveOutGetNumDevs();
 
+    // ---------- 媒体组件探测（kernel32.dll） ----------
+
+    /// <summary>加载系统 DLL（仅探测存在性，进程内不释放）。返回 IntPtr.Zero = 系统缺少该组件——
+    /// 语音自检用它探测 Media Foundation（mfplat.dll）：N 版 Windows 未装「媒体功能包」/
+    /// 精简系统缺失时，WPF MediaPlayer 底层管线整体不可用，所有提示音（含试听）必然无声。</summary>
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibrary(string fileName);
+
     // ---------- 低级钩子（user32.dll） ----------
 
     /// <summary>WH_KEYBOARD_LL 低级键盘钩子 id。</summary>

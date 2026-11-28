@@ -42,10 +42,16 @@ public partial class VoiceSettingsWindow : Window
     /// <summary>正在程序化刷新下拉（抑制 SelectionChanged 回调，防"刷新 → 选择变更 → 再刷新"递归）。</summary>
     private bool _refreshing;
 
+    /// <summary>本次试听点击是否尚未出结果（失败弹窗去重：同步装载失败与异步 MediaFailed
+    /// 双路径，同一次点击至多弹一个窗）。</summary>
+    private bool _awaitingPreviewResult;
+
     public VoiceSettingsWindow(MainViewModel vm)
     {
         InitializeComponent();
         _vm = vm;
+        _vm.PreviewFailed += OnPreviewFailed;   // 试听装载 / 解码失败即时弹窗（可复制错误码上报）
+        Closed += (_, _) => _vm.PreviewFailed -= OnPreviewFailed;
         _editThemeIndex = SectThemes.IndexOf(vm.CurrentLook.Theme);
         ThemePicker.ItemsSource = SectThemes.All.Select(t => t.DisplayName).ToList();
         ThemePicker.SelectionChanged += (_, _) =>
@@ -147,25 +153,43 @@ public partial class VoiceSettingsWindow : Window
         RefreshRow(cue);
     }
 
-    /// <summary>试听：音量为 0 或找不到音频文件时明确提示。
-    /// 此前这两种情况都是静默 return（点了毫无反应），用户无从判断“为什么没声音”。</summary>
+    /// <summary>试听：音量为 0 或找不到音频文件时明确提示（带错误码）；装载 / 解码失败由
+    /// <see cref="OnPreviewFailed"/> 弹窗——此前“文件在、音量正常、播放器打不开”这条路
+    /// 只有日志，界面零反馈，用户无从知晓更无从上报。</summary>
     private void OnPreview(SoundCue cue)
     {
         if (_vm.SoundVolume <= 0)
         {
             MessageBox.Show(this,
-                "提示语音音量为 0%：试听也不会有声音。\n请先点主界面底栏的音量图标把音量调高。",
+                "[VC-05] 提示语音音量为 0%：试听也不会有声音。\n请先点主界面底栏的音量图标把音量调高。",
                 "语音设置", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
+        _awaitingPreviewResult = true;
         if (_vm.PreviewThemeVoice(_editThemeIndex, cue)) return;
+        _awaitingPreviewResult = false;
         MessageBox.Show(this,
-            $"没有找到{MainViewModel.VoiceCueName(cue)}语音的音频文件（{_vm.VoiceDefaultLabel(_editThemeIndex, cue)}）。\n"
+            $"[VC-04] 没有找到{MainViewModel.VoiceCueName(cue)}语音的音频文件（{_vm.VoiceDefaultLabel(_editThemeIndex, cue)}）。\n"
             + "可以把配套音频放回程序目录（与 exe 同级），或点「导入…」选择自己的音频文件。",
             "语音设置", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
-    /// <summary>刷新顶部警示条：音量为 0 / 配套音频缺失 / 自定义音频文件丢失（无问题则隐藏）。</summary>
+    /// <summary>试听装载 / 解码失败弹窗：错误码 + 系统错误码（HRESULT）+ 诊断行。
+    /// 标准 MessageBox 支持按 Ctrl+C 整体复制——用户原样转给开发者即可定位，
+    /// 不再需要引导用户去翻日志文件。每次试听点击至多弹一个（<see cref="_awaitingPreviewResult"/>）。</summary>
+    private void OnPreviewFailed(VoiceError error)
+    {
+        if (!_awaitingPreviewResult) return;
+        _awaitingPreviewResult = false;
+        MessageBox.Show(this,
+            $"试听播放失败 {error.Code}。\n{error.Hint}\n\n"
+            + "——按 Ctrl+C 复制本弹窗全部文字，原样发给开发者即可定位——\n"
+            + $"{error.Report}\n{_vm.VoiceDiagnostics()}",
+            "语音设置", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    /// <summary>刷新顶部警示条：音量为 0 / 媒体组件缺失 / 无输出设备 / 配套音频缺失 /
+    /// 自定义音频文件丢失 / 本次运行最近一条语音错误（无问题则隐藏）。</summary>
     private void UpdateWarnings()
     {
         var warning = _vm.VoiceSetupWarning(_editThemeIndex);

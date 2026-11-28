@@ -230,6 +230,10 @@ public partial class MainWindow : Window
         // 驱动路线导引：等主窗渲染完再弹（Background 优先级），否则模态窗会压在一张白底主窗上。
         Dispatcher.BeginInvoke(new Action(() => _vm.RunDriverAdvisorOnce()),
             System.Windows.Threading.DispatcherPriority.Background);
+        // 语音系统启动自检弹窗（媒体组件缺失 / 无输出设备 → 弹一次带错误码的自检窗）：
+        // 同样等 Background 优先级，且排在驱动导引之后，两个模态窗不叠在同一帧。
+        Dispatcher.BeginInvoke(new Action(() => _vm.ShowStartupVoiceDialogIfNeeded()),
+            System.Windows.Threading.DispatcherPriority.Background);
         // 方案档位按钮：初值回填；后续随 VM.ActiveProfile 变更同步选中态。
         // 不用 IsChecked 双向绑定：同组互斥取消选中会破坏绑定（WPF 已知问题）。
         // 设置菜单选中标记：键盘注入 / 键帽配色 / 键帽可视化 随 VM 状态同步

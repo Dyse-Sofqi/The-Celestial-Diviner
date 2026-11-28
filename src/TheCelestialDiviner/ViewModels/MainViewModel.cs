@@ -2,6 +2,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Input;
@@ -67,6 +68,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     private bool _ddCrashFallback;
     private string? _ddFetchStatus;  // DD 驱动获取进度提示（注释区展示；null = 无进行中/刚结束的提示）
     private readonly System.Windows.Threading.DispatcherTimer _ddStatusTimer = new(); // 获取状态提示自动消退
+    // 语音错误会话记录：警示条呈现“本次运行最近一条”（运行时失败不弹窗，避免打断游戏）。
+    private readonly List<VoiceError> _voiceErrors = new();
+    private bool _startupVoiceDialogShown;   // 启动语音自检弹窗只弹一次（媒体组件缺失 / 无输出设备）
     // UI 线程卡顿探针：200ms 定时器，实际间隔明显超时即说明 UI 线程被占（点击 / 拖动会同时变迟钝）。
     // 与输入管线探针互补——那个测"事件送达晚多少"，这个测"UI 线程本身有没有被堵住"。
     private readonly System.Windows.Threading.DispatcherTimer _uiProbeTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
@@ -276,6 +280,17 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         _soundVolume = Compat.Clamp(_config.SoundVolume, 0, 100);
         _soundCue.Volume = _soundVolume / 100.0;
         _soundCue.ApplyTheme(CurrentLook.Theme, ThemeSoundFor(CurrentLook.Theme));   // 主题语音方案（高松灯 / 墨提斯 + 按主题自定义）
+        // 语音运行时失败上报：记入会话错误（语音设置警示条呈现“最近一条”）+ UI 日志留痕。
+        // 不弹窗——开关 / 切换音可能在游戏进行中失败，模态窗会打断操作；
+        // “必无声”的系统侧问题（媒体组件缺失 / 无输出设备）由主窗渲染后的启动自检弹窗负责。
+        _soundCue.CueFailed += err =>
+        {
+            _voiceErrors.Add(err);
+            AddLog($"语音播放失败 {err.Report}");
+        };
+        // 试听失败转发：语音设置窗口订阅本事件弹窗（不直接暴露服务实例——
+        // 属性名 SoundCue 会遮蔽 Services.SoundCue 枚举，破坏 VoiceCueName 等签名）。
+        _soundCue.PreviewFailed += err => PreviewFailed?.Invoke(err);
         LogVoiceDiagnostics();   // 语音链路自检：缺文件 / 音量 0 在这里一次写清，便于排查“没声音”
 
         // 调度器日志 → UI 日志面板（钩子线程触发，封送到 UI 线程）。
@@ -2585,10 +2600,15 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             Logger.Info($"语音自检：{theme.DisplayName} 主题配套音频 3/3 就绪，音量 {_soundVolume:0}%");
 
         if (_soundVolume <= 0)
-            Logger.Warn("语音自检：提示语音音量为 0%，所有提示音（含试听）都不会发声");
+            Logger.Warn("语音自检 [VC-05]：提示语音音量为 0%，所有提示音（含试听）都不会发声");
+
+        if (!SoundCueService.MediaFoundationAvailable)
+            Logger.Warn("语音自检 [VC-06]：系统缺少 Windows 媒体组件（Media Foundation，mfplat.dll 加载失败）"
+                + "——WPF 播放器整体失效，所有提示音（含试听）都不会发声；"
+                + "N 版 Windows 请在「可选功能」安装「媒体功能包」，精简 / Lite 系统需补齐系统组件");
 
         if (NoAudioOutput())
-            Logger.Warn("语音自检：系统当前没有可用的音频输出设备——所有提示音都不会发声，"
+            Logger.Warn("语音自检 [VC-07]：系统当前没有可用的音频输出设备——所有提示音都不会发声，"
                 + "请检查声音设置里的默认播放设备（蓝牙耳机断开 / 设备被禁用时常见）");
     }
 
@@ -2600,17 +2620,21 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 语音设置对话框顶部的警示文案（null = 一切正常）。三类“点了没声音”的常见原因，
-    /// 此前只在日志里留痕、界面零反馈：音量为 0 / 主题配套音频缺失 / 已选的自定义音频文件丢失。
+    /// 语音设置对话框顶部的警示文案（null = 一切正常）。覆盖全部“点了没声音”的已知原因，
+    /// 此前只在日志里留痕、界面零反馈：音量为 0 / 媒体组件缺失 / 无输出设备 /
+    /// 主题配套音频缺失 / 已选的自定义音频文件丢失，另附本次运行最近一条语音错误（含错误码）。
     /// </summary>
     public string? VoiceSetupWarning(int themeIndex)
     {
         var problems = new List<string>();
         if (_soundVolume <= 0)
-            problems.Add("提示语音音量为 0%（底栏音量图标已显示静音态）：所有提示音与试听都不会发声。");
+            problems.Add("提示语音音量为 0%（底栏音量图标已显示静音态）：所有提示音与试听都不会发声。[VC-05]");
+        if (!SoundCueService.MediaFoundationAvailable)
+            problems.Add("系统缺少 Windows 媒体组件（Media Foundation）：WPF 播放器整体失效，所有提示音与试听都不会发声。"
+                + "N 版 Windows 请在「设置 → 应用 → 可选功能」安装「媒体功能包」；精简 / Lite 系统需补齐系统组件。[VC-06]");
         if (NoAudioOutput())
             problems.Add("系统当前没有可用的音频输出设备：所有提示音与试听都不会发声。"
-                + "请检查 Windows 声音设置里的默认播放设备（蓝牙耳机断开 / 设备被禁用时常见）。");
+                + "请检查 Windows 声音设置里的默认播放设备（蓝牙耳机断开 / 设备被禁用时常见）。[VC-07]");
 
         var theme = SectThemes.ByIndex(themeIndex);
         var (start, stop, cycle) = SectThemes.CueFiles(theme);
@@ -2634,7 +2658,57 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             problems.Add($"该主题选了自定义语音但文件已丢失：{string.Join("、", lost)}。"
                 + "请重新导入，或在下拉里选回「默认音频」。");
 
+        if (_voiceErrors.LastOrDefault() is { } last)
+            problems.Add($"本次运行最近一次语音错误：{last.Report} —— {last.Hint}");
+
         return problems.Count == 0 ? null : string.Join("\n", problems);
+    }
+
+    /// <summary>试听失败转发（语音设置窗口订阅弹窗；实际来源为 <see cref="SoundCueService"/> 的 PreviewFailed 事件）。</summary>
+    public event Action<VoiceError>? PreviewFailed;
+
+    /// <summary>
+    /// 一行语音诊断信息（错误弹窗尾部附带，用户按 Ctrl+C 整体复制弹窗即可带走）：
+    /// 版本 · 主题 · 音量 · 输出设备数 · 媒体组件状态。
+    /// </summary>
+    public string VoiceDiagnostics()
+    {
+        var version = Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "?";
+        return $"v{version} · {CurrentLook.Theme.DisplayName} · 音量 {_soundVolume:0}%"
+            + $" · 输出设备 {NativeMethods.waveOutGetNumDevs()}"
+            + $" · 媒体组件 {(SoundCueService.MediaFoundationAvailable ? "正常" : "缺失")}";
+    }
+
+    /// <summary>
+    /// 启动语音自检弹窗（主窗渲染后调用，每次运行至多一次）：媒体组件缺失（VC-06）或
+    /// 无音频输出设备（VC-07）这两类“必然无声”的机器侧问题，此前只在日志里留痕——
+    /// 用户不看日志，永远不知道原因。弹窗带错误码与诊断行，Ctrl+C 整体复制发给开发者即可定位。
+    /// </summary>
+    public void ShowStartupVoiceDialogIfNeeded()
+    {
+        if (_startupVoiceDialogShown) return;
+        _startupVoiceDialogShown = true;
+
+        var problems = new List<VoiceError>();
+        if (!SoundCueService.MediaFoundationAvailable)
+            problems.Add(new VoiceError(VoiceCodes.MediaFoundationMissing, "语音系统自检",
+                "mfplat.dll 加载失败"));
+        if (NoAudioOutput())
+            problems.Add(new VoiceError(VoiceCodes.NoAudioDevice, "语音系统自检",
+                "waveOut 设备数 0"));
+        if (problems.Count == 0) return;
+
+        _voiceErrors.AddRange(problems);
+        foreach (var problem in problems)
+            Logger.Warn($"语音自检：{problem.Report} —— {problem.Hint}");
+
+        var body = string.Join("\n\n", problems.Select(p => $"{p.Report}\n{p.Hint}"));
+        MessageBox.Show(
+            "语音系统自检发现问题，所有提示语音（含试听）都不会发声：\n\n"
+            + body + "\n\n"
+            + "——按 Ctrl+C 复制本弹窗全部文字，原样发给开发者即可定位——\n"
+            + VoiceDiagnostics(),
+            "语音系统自检", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     /// <summary>

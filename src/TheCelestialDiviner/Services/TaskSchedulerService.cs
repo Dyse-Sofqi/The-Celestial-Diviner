@@ -393,8 +393,10 @@ public sealed class TaskSchedulerService
         {
             // 按压模式：置位激活，全局 Hold 计数 +1（暂停所有 Toggle）。
             task.Active = true;
-            Interlocked.Increment(ref _activeHoldCount);
+            var holds = Interlocked.Increment(ref _activeHoldCount);
             task.Wake.Set();
+            if (holds == 1)
+                OnLog($"按压连发 [{name}] 已激活：按住期间所有开关模式连发暂停（全局暂停规则），全部释放后恢复。");
         }
     }
 
@@ -423,6 +425,7 @@ public sealed class TaskSchedulerService
             // 旧版靠任务循环 2ms 轮询感知；事件化后广播唤醒全部任务立即重新评估。
             foreach (var t in _tasks)
                 t.Wake.Set();
+            OnLog("按压连发已全部释放：开关模式连发恢复。");
         }
     }
 
@@ -465,22 +468,43 @@ public sealed class TaskSchedulerService
                     continue;
                 }
 
-                // Hold 自环释放探测（深管道物理注入模式的松键丢失兜底，见 RunReleaseProbe）：
-                // 仅在门控命中且存活信号沉默超阈值时运行。按住期间穿过的自动重复会持续
-                // 刷新信号，正常不触发（零节奏代价）；信号沉默 ≈ 已松开但释放被回环吞掉。
+                // Hold 释放丢失自愈（物理注入模式下事件在钩子之前就可能被系统丢弃——
+                // 实测：DD 鼠标连点洪峰下非方案目标键的物理抬起也会丢，任务卡死继续连点，
+                // 成为放大洪峰的恶性循环）。存活信号沉默超阈值时按任务形态分流：
+                // - 自环（目标=源）→ 专用释放探测（注入会翻转异步键态，GetAsyncKeyState 不可信）；
+                // - 非自环 → 异步键态裁决：源键已抬起即自动停止并清按住表（~0.6-1s 自愈）；
+                //   按住期间穿过的自动重复持续刷新信号，正常不触发（零节奏代价）。
                 if (!isToggle &&
                     unchecked(Environment.TickCount - task.LastSourceEventTick) > Constants.ProbeLivenessMs &&
-                    IsReleaseProbeEligible(task))
+                    InputSimulatorService.IsPhysicalInjectionMode)
                 {
-                    if (!task.ProbeAnnounced)
+                    if (IsReleaseProbeEligible(task))
                     {
-                        task.ProbeAnnounced = true;
-                        OnLog($"按压连发 [{InputNameMapper.GetTargetName(task.Configs[0])}] 启用释放探测" +
-                              $"（回环 RTT≈{EchoGuard.RttEwmaMs}ms 超过连发周期，物理释放可能被回环名额吞没）。");
+                        if (!task.ProbeAnnounced)
+                        {
+                            task.ProbeAnnounced = true;
+                            OnLog($"按压连发 [{InputNameMapper.GetTargetName(task.Configs[0])}] 启用释放探测" +
+                                  $"（回环 RTT≈{EchoGuard.RttEwmaMs}ms 超过连发周期，物理释放可能被回环名额吞没）。");
+                        }
+                        sw.Reset();
+                        RunReleaseProbe(task);
+                        continue;
                     }
-                    sw.Reset();
-                    RunReleaseProbe(task);
-                    continue;
+
+                    if (IsAsyncReleaseCheckEligible(task) &&
+                        (NativeMethods.GetAsyncKeyState(task.Source.VirtualKey) & 0x8000) == 0)
+                    {
+                        lock (_gate)
+                        {
+                            if (!task.Active) continue;
+                            Deactivate(task);
+                            _downSources.Remove(task.Source);
+                            NotifyFiringChangedLocked();
+                        }
+                        OnLog($"按压连发 [{InputNameMapper.GetTargetName(task.Configs[0])}] 的物理释放事件"
+                              + "在注入负载下丢失（存活信号沉默且异步键态已抬起），已自动停止。");
+                        continue;
+                    }
                 }
 
                 // 发射一次完整输入（按住 HoldMs → 抬起）；多目标依次轮换。
@@ -520,11 +544,28 @@ public sealed class TaskSchedulerService
     }
 
     /// <summary>
+    /// 释放丢失自愈（异步键态裁决）的门控：仅"源键上没有注入名额"的任务可信任
+    /// <see cref="NativeMethods.GetAsyncKeyState"/>——自环任务（目标=源）的异步键态
+    /// 被自己的注入事件不断翻转，不可用（走 <see cref="IsReleaseProbeEligible"/> 的
+    /// 专用释放探测）。鼠标源不收（异步键态映射不同，且滚轮无按住语义）。
+    /// </summary>
+    private bool IsAsyncReleaseCheckEligible(RunningTask task)
+    {
+        if (task.Section == ToggleSection.Multi) return false;
+        if (task.Configs.Count != 1) return false;
+        var cfg = task.Configs[0];
+        if (task.Source.Kind != InputKind.Keyboard) return false;
+        if (cfg.Kind == TargetKind.Keyboard && cfg.VirtualKey == task.Source.VirtualKey) return false;
+        return true;
+    }
+
+    /// <summary>
     /// Hold 自环释放探测的门控：仅"自环 + 物理级注入 + 回环管道深于连发周期"时启用。
     /// 非自环（目标≠源）的源键上没有注入名额，物理释放天然直达；Interception
     /// （RTT≈0~16ms）名额队列深度 ≤1，FIFO 守恒成立（物理释放要么直接通过、要么由
     /// 位移回环立即补上），均无需探测；SendInput 模式事件带魔数标记、钩子精确过滤，
-    /// 更不涉及。
+    /// 更不涉及。非自环任务的释放丢失走 <see cref="IsAsyncReleaseCheckEligible"/> 的
+    /// 异步键态裁决（注入洪峰下事件可能在钩子之前被系统丢弃，与回环名额无关）。
     /// </summary>
     private bool IsReleaseProbeEligible(RunningTask task)
     {
