@@ -318,7 +318,70 @@
 - ⚠️ 边界：dll 物理缺失 / 目录只读救不了（照旧完整提示）；即使外部工具每次开机重铺缓存，
   自愈每轮自动跑，用户无感；Toggle 自环"按下被吞"是同源疾病未修（见坑 1 不变量 7）
 
-## 待发 v2.0.1 · 排查「衍天高手没有声音」——缺 WMP 组件被误判为解码失败（2026-12-07）
+## 发版 v2.0.2 · 换播放引擎：mp3 / wav 内置解码 + winmm，彻底不依赖 WMP（2026-12-07）
+
+- 📄 发版规范落地：新增 `docs/发版规范.md`——**每次发版只步进 0.0.1**（本版即 2.0.1 → 2.0.2），
+  双端（Gitee + GitHub）Release / 附注标签 / 打包口径 / 验证清单全部写进规范
+
+- 📋 背景：2.0.1 只做到「准确指认 VC-08」，那类用户**仍然没声**（WPF 播放器缺 WMP 就没解码器）。
+  用户追问「必须用 WMP 才能发声吗」→ 结论：不是必须，只是 WPF `MediaPlayer` 的实现绑定；
+  拍板方案 A：自带解码（NLayer）+ winmm 输出，目标 = 默认提示音零系统媒体依赖
+- ✅ 新引擎（`Helpers/Audio/`）：
+  - `AudioDecoder`：wav 自解析 RIFF（PCM 8/16/24/32-bit 与 32-bit float、WAVE_FORMAT_EXTENSIBLE
+    的 SubFormat；整文件读入内存、块按 2 字节对齐；错误消息面向用户）；mp3 用 NLayer 3.0.1
+    （MIT、netstandard2.0、76 KB、无依赖）逐块解成 float
+  - `AudioClip`：交错 float 采样 + 采样率 / 声道；`RenderPcm16(volume)` 软件增益（0~1 精确）；
+    防御：>120 秒 / 0 采样 / >2 声道直接判解码失败
+  - `WaveOutPlayer`：winmm `waveOutOpen/PrepareHeader/Write` + 后台监视线程（20ms 轮询 WHDR_DONE）
+    播完自动释放；`Stop` 立即 reset + 释放；每次 Play 重建（连点抢占），多实例 = 多路流系统混音
+- ✅ `SoundCueService` 双路径：mp3/wav 同步解码（内置）→ WaveOutPlayer；m4a/aac/wma 仍走
+  `MediaPlayer` 兜底（保留 1.9.10 的同源不重装 / 换源换实例 / 失败重试一次）。新增
+  `IsWmpFallback(cue)` 供诊断；内置路径失败按 IO/权限 → VC-01、其余 → VC-02（解码），同步上报不重试
+- ✅ 顺带修：WMP 兜底重试此前 `Open → Close` 会把 `_retries` 清零，坏文件每 250ms 无限重开；
+  重试改走 `OpenWmp`（保留计数），只重试一次
+- ✅ 诊断口径重建：
+  - 移除 `MediaFoundationAvailable` 与 `NativeMethods.LoadLibrary`（旧 MF 探测退役；VC-06 不再产生，
+    常量保留语义）
+  - `LogVoiceDiagnostics`：只有当前主题真的走 WMP 兜底才提示 VC-08（mp3/wav 用户零噪音）
+  - `VoiceSetupWarning`：VC-06 删除；VC-08 仅在 `IsWmpFallback` 为真时出现，文案改为
+    「m4a/aac/wma 无法播放（mp3/wav 不受影响），建议转格式」
+  - `ShowStartupVoiceDialogIfNeeded`：只报 VC-07 + 本次运行真实发生过的 VC-08；弹窗首句去掉
+    「所有提示语音都不会发声」的绝对表述
+  - `VoiceDiagnostics`：`媒体组件(MF) … · WMP …` → `音频引擎 内置(mp3/wav) · WMP …`
+  - `MainViewModel` 的 CueFailed / PreviewFailed 订阅提到 `ApplyTheme` 之前（内置解码同步上报）
+- 🧪 验证（本机 Win10 19045 + WMP 12；探针 `crashdumps/wmp-probe-test2`、`wmp-probe-test3`）：
+  - 解码：高松灯启动.mp3 48 kHz/2ch/1.61 s（RMS 0.0594）；墨提斯，启动！.wav 32 kHz/1ch/0.90 s
+  - 内嵌「衍天高手启动」mp3（37,490 B）→ 48 kHz/2ch/1.56 s；内嵌「莫问糕手启动」wav →
+    32 kHz/1ch/1.66 s（用 `pack://…;component/…` 取真实内嵌资源，解码 + 播放全过）
+  - 软件音量：100% 峰值 15654 / 50% 7827 / 0% 0（50% 恰为一半、0% 全零）
+  - waveOut：播放中缓冲已排给设备 → 播完 WHDR_DONE 自动释放；播到一半 Stop 立即释放
+  - 模块：内置播放路径 `wmp.dll` / `mfplat.dll` / `mp3dmod.dll` **均未加载**（证明不碰 WMP/MF）
+  - 服务：默认主题 3 段 mp3 装载 25~45ms、无错误、`IsWmpFallback=false`；莫问主题 wav 同样；
+    启动 / 停止 / 切换 + 10 次连点无错误
+  - 试听 6 段默认音频全成功；坏 wav / 坏 mp3 → VC-02（同步）；假 m4a → 兜底走 WMP
+    （`wmp.dll` 已加载）并给出 VC-02（本机 WMP 正常，坏文件才报解码错）；音量 0 播放不报错
+  - `dotnet build -c Release` 0 警告 0 错误
+- ⚠️ 未做 / 待验证：**听感需人工验收**（探针只能证明缓冲被声卡消费、采样非静音，听不到）；
+  未在「真的缺 WMP」的机器上跑（本机有 WMP；但内置路径已证明不加载 WMP/MF，依赖已断）；
+  m4a/aac/wma 在有 WMP 的机器上行为未单独回归
+- 📌 取舍：m4a/aac/wma 不做内置解码（AAC / WMA 解码器体积与许可都不划算），改为建议转 mp3/wav；
+  即「默认语音可以彻底不要 WMP，这几种格式不行」
+- 📦 csproj → **2.0.2 / 2.0.2.0**（配置 v22 不变）；新增 `PackageReference NLayer 3.0.1`；
+  CHANGELOG 首段 `## v2.0.2 — 2026-12-07`；release-notes / README / audio README / 语音设置说明同步
+- 📦 包：`dist/TheCelestialDiviner-2.0.2-win64/` 23 项（22 文件 + `interception\` 三文件，含
+  `NLayer.dll` / `NLayer-LICENSE.txt`，**不含**闭源 DD 驱动）；zip 25 个文件条目 /
+  **2,060,148 B**，sha256 `e2e6c18e0945d48963535bf68cbf7ca4932e0a421c28f1292b664f0d381a398e`；
+  exe `FileVersion = 2.0.2.0`、`ProductVersion = 2.0.2+9f0727a…`（发版提交，publish 时 HEAD）
+- ✅ 双端发版：附注标签 `v2.0.2` → 发版提交 `9f0727a`（tag 对象 `6fee1c7c…`，Gitee / GitHub 两端 tag 一致）
+  - **GitHub Release**：`v2.0.2`，asset `TheCelestialDiviner-2.0.2-win64.zip` 2,060,148 B、
+    `state=uploaded`、API digest `sha256:e2e6c18e…` 与本地一致
+  - **Gitee Release**：id **1420451**，附件 2,060,148 B；`releases/latest` → `v2.0.2`；
+    直链下载 2,060,148 B、sha256 与本地逐字节一致（程序内「检查更新」主通道已能发现）
+- ✅ 发版规范：`docs/发版规范.md` 生效（**每次发版只步进 0.0.1**；本版 2.0.1 → 2.0.2），
+  README「二次开发」加入口链接
+- ⏳ 未做：真机听感验收（探针已证明内置路径不加载 WMP / MF）；m4a / aac / wma 仍走系统 WMP
+
+## 发版 v2.0.1 · 排查「衍天高手没有声音」——缺 WMP 组件被误判为解码失败（2026-12-07）
 
 - 📋 用户反馈：衍天高手没有声音（任何主题都不响）；附 v2.0.0 试听弹窗截图：
   `[VC-02] 试听·媒体 · HRESULT 0x80131501 · InvalidWmpVersionException: 需要 Windows Media Player
@@ -383,6 +446,8 @@
 - ⏳ 未做：Gitee / GitHub Release 推送与双通道验证（本轮只做本地构建 + 包，未动远端）；
   发布时按 2.0.0 流程跑 `gh-api-release.ps1` / `publish-gitee-release.sh`，
   并验证 `releases/latest` 与附件 sha256
+- 🔁 **后续（本条目补记）**：2.0.1 未单独打 tag / 建 Release——它随 v2.0.2 一起推上 main
+  （该版 CHANGELOG 条目随包内嵌，用户可见）；2.0.2 发版时 main 已同步两端
 
 ## 发版 v2.0.0（2026-11-28）
 
