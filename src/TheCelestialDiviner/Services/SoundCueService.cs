@@ -39,11 +39,12 @@ public enum SoundCue
 /// </para>
 /// <para>
 /// 失败上报（补齐“文件在、音量正常却无声”的最后一段静默路）：装载 / 媒体 / 播放三级失败
-/// 都带错误码（<see cref="VoiceError"/>，VC-01~03）对外上报——试听失败 <see cref="PreviewFailed"/>
-/// 由语音设置窗口弹窗（用户主动操作，允许模态），运行时失败 <see cref="CueFailed"/> 只进
-/// 事件日志与警示条（游戏中弹模态窗会打断操作）；系统侧的“必无声”问题（Media Foundation
-/// 缺失 / 无输出设备）由 <see cref="MediaFoundationAvailable"/> 与 waveOut 设备数在启动自检
-/// 直接定责（VC-06 / VC-07）。
+/// 都带错误码（<see cref="VoiceError"/>，VC-01~03，媒体级再细分出 WMP 组件缺失 VC-08）对外上报——
+/// 试听失败 <see cref="PreviewFailed"/> 由语音设置窗口弹窗（用户主动操作，允许模态），
+/// 运行时失败 <see cref="CueFailed"/> 只进事件日志与警示条（游戏中弹模态窗会打断操作）；
+/// 系统侧的“必无声”问题（Media Foundation 缺失 / WMP 组件缺失 / 无输出设备）由
+/// <see cref="MediaFoundationAvailable"/>、<see cref="Helpers.WmpAvailability"/> 与 waveOut 设备数
+/// 在启动自检直接定责（VC-06 / VC-08 / VC-07）。
 /// </para>
 /// </summary>
 public sealed class SoundCueService
@@ -92,6 +93,28 @@ public sealed class SoundCueService
 
     private VoiceError? _lastCueError;   // CueFailed 去重基准（按错误内容判等，Time 不参与比较）
 
+    /// <summary>MILAVERR_INVALIDWMPVERSION：WPF 媒体管线（MIL = Media Integration Layer）找不到可用的
+    /// Windows Media Player。与 <see cref="InvalidWmpVersionException"/> 同源，两者都要认。</summary>
+    private const int MilErrInvalidWmpVersion = unchecked((int)0x88980507);
+
+    /// <summary>
+    /// 按异常特征细分媒体错误码：WPF 的 MediaPlayer 走 Windows Media Player（旧版）的 ActiveX 播放器，
+    /// 系统没有 WMP 10+ 时 Open 必然失败——外层 InvalidWmpVersionException，内层
+    /// MILAVERR_INVALIDWMPVERSION (0x88980507)。这类机器 mfplat.dll 通常仍在（自检显示「媒体组件正常」
+    /// 会误导排查），单独成码 VC-08，Hint 直接给组件安装路径；其余解码失败维持 VC-02。
+    /// </summary>
+    private static string ClassifyMediaCode(Exception? ex)
+    {
+        for (var cur = ex; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is InvalidWmpVersionException) return VoiceCodes.WmpUnsupported;
+            if (cur.HResult == MilErrInvalidWmpVersion) return VoiceCodes.WmpUnsupported;
+            if (cur.Message.IndexOf("INVALIDWMPVERSION", StringComparison.OrdinalIgnoreCase) >= 0)
+                return VoiceCodes.WmpUnsupported;
+        }
+        return VoiceCodes.MediaFailed;
+    }
+
     /// <summary>试听失败上报：一律透传（“每次试听点击至多弹一个窗”的节奏由窗口侧控制）。</summary>
     private void RaisePreview(VoiceError? error)
     {
@@ -110,7 +133,7 @@ public sealed class SoundCueService
             return;
         }
         LastError = error;
-        if (error.Equals(_lastCueError)) return;
+        if (error.SameAs(_lastCueError)) return;
         _lastCueError = error;
         CueFailed?.Invoke(error);
     }
@@ -487,7 +510,7 @@ public sealed class SoundCueService
     /// 2) 换源 → 换全新 MediaPlayer 实例（复用实例在播放中被 Stop/Close 后，WMP 内部会话残留，
     ///    下次 Open 可能报 0xC00D11B1 且此后静默无声，只有重建实例才能恢复）；
     /// 3) 装载失败 → 250ms 后自动重试一次；播放前若仍处失败态再自愈一次。
-    /// 失败（VC-01 装载 / VC-02 媒体 / VC-03 播放）经 <see cref="_report"/> 上报：
+    /// 失败（VC-01 装载 / VC-02 媒体 / VC-03 播放 / VC-08 WMP 组件缺失）经 <see cref="_report"/> 上报：
     /// null = 装载成功（兼作运行时错误的去重复位）。
     /// </summary>
     private sealed class Cue
@@ -603,8 +626,12 @@ public sealed class SoundCueService
             Logger.Error($"{_label}提示音加载失败。", e.ErrorException);
             Ready = false;
             Failed = true;
-            _report(new VoiceError(VoiceCodes.MediaFailed, $"{_label}·媒体",
+            var code = ClassifyMediaCode(e.ErrorException);
+            _report(new VoiceError(code, $"{_label}·媒体",
                 ExceptionText.Describe(e.ErrorException), e.ErrorException.HResult));
+
+            // 缺 WMP 组件（VC-08）是确定性故障：250ms 重试只会再失败一次，纯属噪音。
+            if (code == VoiceCodes.WmpUnsupported) return;
 
             // 偶发失败（WMP 会话冲突等）：250ms 后重试一次，成功即恢复，不必等下次 ApplyTheme。
             // 试听不自动重试（_allowRetry = false）：失败即时弹窗，再点一次试听即手动重试。

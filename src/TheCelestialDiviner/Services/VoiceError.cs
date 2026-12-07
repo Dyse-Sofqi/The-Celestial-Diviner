@@ -16,11 +16,18 @@ public sealed record VoiceError(string Code, string Cue, string Detail, int HRes
     {
         VoiceCodes.LoadFailed => "打开音频文件时出错：文件可能被占用、格式不受支持，或系统媒体组件异常。",
         VoiceCodes.MediaFailed => "Windows 媒体组件解码失败：多为系统缺少媒体功能（N 版 / Lite 精简系统）或音频设备异常。",
+        VoiceCodes.WmpUnsupported => "系统缺少「Windows 媒体播放器（旧版）」组件，或版本低于 10"
+            + "——WPF 播放器靠它解码，所有提示音（含试听）都不会发声。装回组件并重启即可："
+            + "Win11「设置 → 系统 → 可选功能 → 添加功能」搜索「Windows Media Player Legacy」；"
+            + "N 版 Windows 在同一入口安装「媒体功能包」（Win10 为「应用 → 可选功能」）；"
+            + "其余可在「控制面板 → 程序 → 启用或关闭 Windows 功能」勾选「媒体功能」"
+            + "（Lite / 精简系统需先补回该组件）。",
         VoiceCodes.PlayFailed => "播放调用出错。",
         VoiceCodes.FileMissing => "音频文件不存在（配套文件被删 / 自定义文件丢失）。",
         VoiceCodes.VolumeZero => "提示语音音量为 0%，所有语音（含试听）都不会发声。",
         VoiceCodes.MediaFoundationMissing => "系统缺少 Windows 媒体组件（Media Foundation）：N 版 Windows 请在"
-            + "「设置 → 应用 → 可选功能」安装「媒体功能包」；精简 / Lite 系统需补齐系统组件。",
+            + "「设置 → 可选功能」安装「媒体功能包」（Win11 在「系统」下、Win10 在「应用」下）；"
+            + "精简 / Lite 系统需补齐系统组件。",
         VoiceCodes.NoAudioDevice => "系统当前没有可用的音频输出设备：请检查 Windows 声音设置里的默认播放设备"
             + "（蓝牙耳机断开 / 设备被禁用时常见）。",
         _ => "",
@@ -33,6 +40,19 @@ public sealed record VoiceError(string Code, string Cue, string Detail, int HRes
         + (HResult != 0 ? $" · HRESULT 0x{HResult:X8}" : "")
         + (Detail.Length > 0 ? $" · {Detail}" : "")
         + $" · {Time:HH:mm:ss}";
+
+    /// <summary>
+    /// 内容判等（<see cref="Time"/> 不参与）——运行时错误去重的唯一基准。
+    /// 注意：记录类型自带的 <c>Equals</c> 会把 <see cref="Time"/> 的自动属性背衬字段也算进去，
+    /// 两条内容相同的错误**永远不相等**（原先按 Equals 去重等于没去重，每次触发都刷一条日志）；
+    /// 去重必须走本方法。
+    /// </summary>
+    public bool SameAs(VoiceError? other) =>
+        other is not null
+        && Code == other.Code
+        && Cue == other.Cue
+        && Detail == other.Detail
+        && HResult == other.HResult;
 }
 
 /// <summary>语音链路错误码（稳定值：已发布的码语义不再改动，新增错误追加新码）。</summary>
@@ -58,4 +78,8 @@ public static class VoiceCodes
 
     /// <summary>系统没有可用的音频输出设备。</summary>
     public const string NoAudioDevice = "VC-07";
+
+    /// <summary>Windows Media Player 组件缺失 / 版本过旧（mfplat 可在但 WMP 层缺失或过旧，
+    /// 特征 = InvalidWmpVersionException / MILAVERR_INVALIDWMPVERSION 0x88980507）。</summary>
+    public const string WmpUnsupported = "VC-08";
 }

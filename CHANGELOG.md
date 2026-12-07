@@ -4,6 +4,36 @@
 下载安装包：[Gitee Releases](https://gitee.com/sofqi/The-Celestial-Diviner/releases/latest) ·
 [GitHub Releases](https://github.com/Dyse-Sofqi/The-Celestial-Diviner/releases)
 
+## v2.0.1 — 2026-12-07
+
+### 修复 · 「衍天高手没有声音」根因定论：系统缺 Windows 媒体播放器，被误判成解码失败（VC-08）
+
+- **用户证据（v2.0.0 试听弹窗）**：`[VC-02] 试听·媒体 · HRESULT 0x80131501 ·
+  InvalidWmpVersionException: 需要 Windows Media Player 版本 10 或更高版本。← COMException:
+  MILAVERR_INVALIDWMPVERSION (HRESULT: 0x88980507)`——而同一条诊断行却写着「媒体组件 正常」，
+  两个结论互相矛盾，排查方向被带偏
+- **根因**：WPF 的 `MediaPlayer` / `MediaElement` 底层是 **Windows Media Player（旧版 / Legacy）
+  的 ActiveX 播放器**，不是 Media Foundation（[dotnet/wpf#10366](https://github.com/dotnet/wpf/issues/10366)）。
+  系统没有 WMP 10+ 时，每一次打开音频都必然失败：Windows N 版没装「媒体功能包」、
+  Win11 移除了「Windows Media Player Legacy」、Lite / 精简系统删掉了 WMP 的机器都属于这一类。
+  它们的 `mfplat.dll` 通常还在，而 v2.0.0 的语音自检只探这一个文件 → 显示「媒体组件 正常」。
+  这类机器上**所有**提示音（含「衍天高手启动」与试听）都不会发声，与主题 / 音频文件无关
+- **新增错误码 VC-08**：媒体级失败按异常特征细分，`InvalidWmpVersionException` /
+  `MILAVERR_INVALIDWMPVERSION (0x88980507)` 归为 VC-08，弹窗 Hint 直接给组件安装路径——
+  Win11 在「设置 → 系统 → 可选功能」装 **Windows Media Player Legacy**；
+  N 版 Windows 装「媒体功能包」（Win10 在「应用 → 可选功能」）；
+  「控制面板 → 程序 → 启用或关闭 Windows 功能 → 媒体功能」同效；
+  装好**重启**即恢复。其余解码失败仍是 VC-02
+- **自检 / 警示条 / 诊断行同一口径**：新增 `WmpAvailability` 探测（版本取 WMP 的 Active Setup
+  组件项，缺失时退回 `wmp.dll` 文件版本；要求 ≥ 10 且 ActiveX 已注册；探测出错按可用处理，
+  不让正常机器误弹窗）。启动日志、语音设置警示条、启动自检弹窗都会给出 VC-08 与装法；
+  错误弹窗诊断行由「媒体组件 正常」改为「媒体组件(MF) 正常 · WMP 12」（缺组件时 `WMP 缺失`），
+  一行即可区分是哪个组件的问题
+- **顺带修**：运行时语音错误去重原先用记录类型的 `Equals`，而它把 `Time` 也算进去——内容相同的
+  两条错误永远不相等，等于没去重（反复按开关会一直刷日志）；改为按内容判等的 `SameAs`。
+  VC-08 是确定性故障，不再做 250ms 自动重试
+- 配置版本（v22）不变、无迁移；受影响的用户升级后启动即被告知缺什么、怎么装
+
 ## v2.0.0 — 2026-11-28
 
 ### 修复 · 语音报错全面显式化：弹窗带错误码，用户复制即可上报

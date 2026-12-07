@@ -2607,6 +2607,12 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
                 + "——WPF 播放器整体失效，所有提示音（含试听）都不会发声；"
                 + "N 版 Windows 请在「可选功能」安装「媒体功能包」，精简 / Lite 系统需补齐系统组件");
 
+        if (!WmpAvailability.Supported)
+            Logger.Warn("语音自检 [VC-08]：系统缺少「Windows 媒体播放器（旧版）」组件或版本低于 10"
+                + "（WPF 播放器靠它解码）——所有提示音（含试听）都不会发声；"
+                + "Win11 在「设置 → 系统 → 可选功能」安装 Windows Media Player Legacy，"
+                + "N 版 Windows 安装「媒体功能包」，装好重启后再试。判定依据：" + WmpAvailability.Detail);
+
         if (NoAudioOutput())
             Logger.Warn("语音自检 [VC-07]：系统当前没有可用的音频输出设备——所有提示音都不会发声，"
                 + "请检查声音设置里的默认播放设备（蓝牙耳机断开 / 设备被禁用时常见）");
@@ -2631,7 +2637,14 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             problems.Add("提示语音音量为 0%（底栏音量图标已显示静音态）：所有提示音与试听都不会发声。[VC-05]");
         if (!SoundCueService.MediaFoundationAvailable)
             problems.Add("系统缺少 Windows 媒体组件（Media Foundation）：WPF 播放器整体失效，所有提示音与试听都不会发声。"
-                + "N 版 Windows 请在「设置 → 应用 → 可选功能」安装「媒体功能包」；精简 / Lite 系统需补齐系统组件。[VC-06]");
+                + "N 版 Windows 请在「设置 → 可选功能」安装「媒体功能包」"
+                + "（Win11 在「系统」下、Win10 在「应用」下）；精简 / Lite 系统需补齐系统组件。[VC-06]");
+        if (!WmpAvailability.Supported)
+            problems.Add("系统缺少「Windows 媒体播放器（旧版）」组件或版本低于 10：WPF 播放器靠它解码，"
+                + "所有提示音与试听都不会发声。Win11 在「设置 → 系统 → 可选功能 → 添加功能」安装"
+                + "「Windows Media Player Legacy」；N 版 Windows 安装「媒体功能包」"
+                + "（Win10 在「应用 → 可选功能」）；"
+                + "也可在「控制面板 → 程序 → 启用或关闭 Windows 功能」勾选「媒体功能」；装好重启后再试。[VC-08]");
         if (NoAudioOutput())
             problems.Add("系统当前没有可用的音频输出设备：所有提示音与试听都不会发声。"
                 + "请检查 Windows 声音设置里的默认播放设备（蓝牙耳机断开 / 设备被禁用时常见）。[VC-07]");
@@ -2676,13 +2689,15 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         var version = Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "?";
         return $"v{version} · {CurrentLook.Theme.DisplayName} · 音量 {_soundVolume:0}%"
             + $" · 输出设备 {NativeMethods.waveOutGetNumDevs()}"
-            + $" · 媒体组件 {(SoundCueService.MediaFoundationAvailable ? "正常" : "缺失")}";
+            + $" · 媒体组件(MF) {(SoundCueService.MediaFoundationAvailable ? "正常" : "缺失")}"
+            + $" · WMP {WmpAvailability.VersionText}";
     }
 
     /// <summary>
-    /// 启动语音自检弹窗（主窗渲染后调用，每次运行至多一次）：媒体组件缺失（VC-06）或
-    /// 无音频输出设备（VC-07）这两类“必然无声”的机器侧问题，此前只在日志里留痕——
-    /// 用户不看日志，永远不知道原因。弹窗带错误码与诊断行，Ctrl+C 整体复制发给开发者即可定位。
+    /// 启动语音自检弹窗（主窗渲染后调用，每次运行至多一次）：媒体组件缺失（VC-06）、
+    /// WMP 组件缺失 / 版本过低（VC-08）与无音频输出设备（VC-07）这三类“必然无声”的机器侧问题，
+    /// 此前只在日志里留痕——用户不看日志，永远不知道原因。弹窗带错误码与诊断行，
+    /// Ctrl+C 整体复制发给开发者即可定位。
     /// </summary>
     public void ShowStartupVoiceDialogIfNeeded()
     {
@@ -2693,6 +2708,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         if (!SoundCueService.MediaFoundationAvailable)
             problems.Add(new VoiceError(VoiceCodes.MediaFoundationMissing, "语音系统自检",
                 "mfplat.dll 加载失败"));
+        if (!WmpAvailability.Supported)
+            problems.Add(new VoiceError(VoiceCodes.WmpUnsupported, "语音系统自检",
+                WmpAvailability.Detail));
         if (NoAudioOutput())
             problems.Add(new VoiceError(VoiceCodes.NoAudioDevice, "语音系统自检",
                 "waveOut 设备数 0"));
