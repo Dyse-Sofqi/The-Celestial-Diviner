@@ -70,7 +70,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     private readonly System.Windows.Threading.DispatcherTimer _ddStatusTimer = new(); // 获取状态提示自动消退
     // 语音错误会话记录：警示条呈现“本次运行最近一条”（运行时失败不弹窗，避免打断游戏）。
     private readonly List<VoiceError> _voiceErrors = new();
-    private bool _startupVoiceDialogShown;   // 启动语音自检弹窗只弹一次（媒体组件缺失 / 无输出设备）
+    private bool _startupVoiceDialogShown;   // 启动语音自检弹窗只弹一次（无输出设备 / 已发生的 m4a 兜底失败）
     // UI 线程卡顿探针：200ms 定时器，实际间隔明显超时即说明 UI 线程被占（点击 / 拖动会同时变迟钝）。
     // 与输入管线探针互补——那个测"事件送达晚多少"，这个测"UI 线程本身有没有被堵住"。
     private readonly System.Windows.Threading.DispatcherTimer _uiProbeTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
@@ -279,10 +279,10 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             : "未设置";
         _soundVolume = Compat.Clamp(_config.SoundVolume, 0, 100);
         _soundCue.Volume = _soundVolume / 100.0;
-        _soundCue.ApplyTheme(CurrentLook.Theme, ThemeSoundFor(CurrentLook.Theme));   // 主题语音方案（高松灯 / 墨提斯 + 按主题自定义）
         // 语音运行时失败上报：记入会话错误（语音设置警示条呈现“最近一条”）+ UI 日志留痕。
         // 不弹窗——开关 / 切换音可能在游戏进行中失败，模态窗会打断操作；
-        // “必无声”的系统侧问题（媒体组件缺失 / 无输出设备）由主窗渲染后的启动自检弹窗负责。
+        // “必无声”的系统侧问题（无输出设备）与兜底格式失败由主窗渲染后的启动自检弹窗负责。
+        // 订阅必须先于 ApplyTheme：2.0.2 起 mp3 / wav 走同步解码，装载失败是同步上报的。
         _soundCue.CueFailed += err =>
         {
             _voiceErrors.Add(err);
@@ -291,6 +291,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         // 试听失败转发：语音设置窗口订阅本事件弹窗（不直接暴露服务实例——
         // 属性名 SoundCue 会遮蔽 Services.SoundCue 枚举，破坏 VoiceCueName 等签名）。
         _soundCue.PreviewFailed += err => PreviewFailed?.Invoke(err);
+        _soundCue.ApplyTheme(CurrentLook.Theme, ThemeSoundFor(CurrentLook.Theme));   // 主题语音方案（高松灯 / 墨提斯 + 按主题自定义）
         LogVoiceDiagnostics();   // 语音链路自检：缺文件 / 音量 0 在这里一次写清，便于排查“没声音”
 
         // 调度器日志 → UI 日志面板（钩子线程触发，封送到 UI 线程）。
@@ -2602,16 +2603,19 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         if (_soundVolume <= 0)
             Logger.Warn("语音自检 [VC-05]：提示语音音量为 0%，所有提示音（含试听）都不会发声");
 
-        if (!SoundCueService.MediaFoundationAvailable)
-            Logger.Warn("语音自检 [VC-06]：系统缺少 Windows 媒体组件（Media Foundation，mfplat.dll 加载失败）"
-                + "——WPF 播放器整体失效，所有提示音（含试听）都不会发声；"
-                + "N 版 Windows 请在「可选功能」安装「媒体功能包」，精简 / Lite 系统需补齐系统组件");
-
-        if (!WmpAvailability.Supported)
-            Logger.Warn("语音自检 [VC-08]：系统缺少「Windows 媒体播放器（旧版）」组件或版本低于 10"
-                + "（WPF 播放器靠它解码）——所有提示音（含试听）都不会发声；"
-                + "Win11 在「设置 → 系统 → 可选功能」安装 Windows Media Player Legacy，"
-                + "N 版 Windows 安装「媒体功能包」，装好重启后再试。判定依据：" + WmpAvailability.Detail);
+        // 2.0.2 起 mp3 / wav 由内置解码器（NLayer + winmm）播放，不再依赖 Media Foundation / WMP；
+        // 只有 m4a / aac / wma 仍走 WPF MediaPlayer 兜底，WMP 缺失只影响这几种格式。
+        var wmpFallback = new[] { SoundCue.Start, SoundCue.Stop, SoundCue.Cycle }
+            .Any(c => _soundCue.IsWmpFallback(c));
+        if (wmpFallback)
+            Logger.Info("语音自检：当前主题有语音走 WMP 兜底（m4a / aac / wma）——"
+                + "mp3 / wav 由内置解码器播放，不需要 WMP");
+        if (!WmpAvailability.Supported && wmpFallback)
+            Logger.Warn("语音自检 [VC-08]：系统缺少「Windows 媒体播放器（旧版）」组件或版本低于 10——"
+                + "当前主题的 m4a / aac / wma 语音无法播放（mp3 / wav 不受影响）；"
+                + "把音频转成 mp3 / wav 即可绕过，或装回组件（Win11「设置 → 系统 → 可选功能」"
+                + "装 Windows Media Player Legacy，N 版装「媒体功能包」）后重启。判定依据："
+                + WmpAvailability.Detail);
 
         if (NoAudioOutput())
             Logger.Warn("语音自检 [VC-07]：系统当前没有可用的音频输出设备——所有提示音都不会发声，"
@@ -2626,25 +2630,22 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 语音设置对话框顶部的警示文案（null = 一切正常）。覆盖全部“点了没声音”的已知原因，
-    /// 此前只在日志里留痕、界面零反馈：音量为 0 / 媒体组件缺失 / 无输出设备 /
-    /// 主题配套音频缺失 / 已选的自定义音频文件丢失，另附本次运行最近一条语音错误（含错误码）。
+    /// 语音设置对话框顶部的警示文案（null = 一切正常）。覆盖全部“点了没声音”的已知原因：
+    /// 音量为 0 / 无输出设备 / 当前主题配套音频缺失 / 已选的自定义音频文件丢失 /
+    /// m4a / aac / wma 遇到缺少 WMP 组件的系统，另附本次运行最近一条语音错误（含错误码）。
+    /// 2.0.2 起 mp3 / wav 由内置解码器播放，WMP / Media Foundation 状态不再单独告警。
     /// </summary>
     public string? VoiceSetupWarning(int themeIndex)
     {
         var problems = new List<string>();
         if (_soundVolume <= 0)
             problems.Add("提示语音音量为 0%（底栏音量图标已显示静音态）：所有提示音与试听都不会发声。[VC-05]");
-        if (!SoundCueService.MediaFoundationAvailable)
-            problems.Add("系统缺少 Windows 媒体组件（Media Foundation）：WPF 播放器整体失效，所有提示音与试听都不会发声。"
-                + "N 版 Windows 请在「设置 → 可选功能」安装「媒体功能包」"
-                + "（Win11 在「系统」下、Win10 在「应用」下）；精简 / Lite 系统需补齐系统组件。[VC-06]");
-        if (!WmpAvailability.Supported)
-            problems.Add("系统缺少「Windows 媒体播放器（旧版）」组件或版本低于 10：WPF 播放器靠它解码，"
-                + "所有提示音与试听都不会发声。Win11 在「设置 → 系统 → 可选功能 → 添加功能」安装"
-                + "「Windows Media Player Legacy」；N 版 Windows 安装「媒体功能包」"
-                + "（Win10 在「应用 → 可选功能」）；"
-                + "也可在「控制面板 → 程序 → 启用或关闭 Windows 功能」勾选「媒体功能」；装好重启后再试。[VC-08]");
+        if (!WmpAvailability.Supported &&
+            new[] { SoundCue.Start, SoundCue.Stop, SoundCue.Cycle }.Any(c => _soundCue.IsWmpFallback(c)))
+            problems.Add("当前主题的语音里有 m4a / aac / wma 格式：系统缺少「Windows 媒体播放器（旧版）」组件，"
+                + "这几种格式无法播放（mp3 / wav 由内置解码器播放，不受影响）。"
+                + "最省事的办法是转成 mp3 / wav 后重新导入；要装组件：Win11「设置 → 系统 → 可选功能 → 添加功能」"
+                + "搜「Windows Media Player Legacy」，N 版装「媒体功能包」，装好重启。[VC-08]");
         if (NoAudioOutput())
             problems.Add("系统当前没有可用的音频输出设备：所有提示音与试听都不会发声。"
                 + "请检查 Windows 声音设置里的默认播放设备（蓝牙耳机断开 / 设备被禁用时常见）。[VC-07]");
@@ -2682,22 +2683,22 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
 
     /// <summary>
     /// 一行语音诊断信息（错误弹窗尾部附带，用户按 Ctrl+C 整体复制弹窗即可带走）：
-    /// 版本 · 主题 · 音量 · 输出设备数 · 媒体组件状态。
+    /// 版本 · 主题 · 音量 · 输出设备数 · 播放引擎 · WMP 状态（只影响 m4a / aac / wma）。
     /// </summary>
     public string VoiceDiagnostics()
     {
         var version = Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "?";
         return $"v{version} · {CurrentLook.Theme.DisplayName} · 音量 {_soundVolume:0}%"
             + $" · 输出设备 {NativeMethods.waveOutGetNumDevs()}"
-            + $" · 媒体组件(MF) {(SoundCueService.MediaFoundationAvailable ? "正常" : "缺失")}"
+            + " · 音频引擎 内置(mp3/wav)"
             + $" · WMP {WmpAvailability.VersionText}";
     }
 
     /// <summary>
-    /// 启动语音自检弹窗（主窗渲染后调用，每次运行至多一次）：媒体组件缺失（VC-06）、
-    /// WMP 组件缺失 / 版本过低（VC-08）与无音频输出设备（VC-07）这三类“必然无声”的机器侧问题，
-    /// 此前只在日志里留痕——用户不看日志，永远不知道原因。弹窗带错误码与诊断行，
-    /// Ctrl+C 整体复制发给开发者即可定位。
+    /// 启动语音自检弹窗（主窗渲染后调用，每次运行至多一次）：没有可用的音频输出设备（VC-07，
+    /// 所有提示音都不响）与本次运行已实际发生的 WMP 兜底失败（VC-08，只影响 m4a / aac / wma）
+    /// 这两类机器侧问题，此前只在日志里留痕——用户不看日志，永远不知道原因。
+    /// 弹窗带错误码与诊断行，Ctrl+C 整体复制发给开发者即可定位。
     /// </summary>
     public void ShowStartupVoiceDialogIfNeeded()
     {
@@ -2705,15 +2706,13 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         _startupVoiceDialogShown = true;
 
         var problems = new List<VoiceError>();
-        if (!SoundCueService.MediaFoundationAvailable)
-            problems.Add(new VoiceError(VoiceCodes.MediaFoundationMissing, "语音系统自检",
-                "mfplat.dll 加载失败"));
-        if (!WmpAvailability.Supported)
-            problems.Add(new VoiceError(VoiceCodes.WmpUnsupported, "语音系统自检",
-                WmpAvailability.Detail));
         if (NoAudioOutput())
             problems.Add(new VoiceError(VoiceCodes.NoAudioDevice, "语音系统自检",
                 "waveOut 设备数 0"));
+        // WMP 缺失只影响 m4a / aac / wma：只有本次运行**真的**因此在兜底路径上失败过才上报，
+        // 不对「系统缺 WMP 但默认语音是 mp3 / wav」的机器误报（那类机器现在能正常出声）。
+        if (_voiceErrors.LastOrDefault(e => e.Code == VoiceCodes.WmpUnsupported) is { } wmpProblem)
+            problems.Add(wmpProblem);
         if (problems.Count == 0) return;
 
         _voiceErrors.AddRange(problems);
@@ -2722,7 +2721,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
 
         var body = string.Join("\n\n", problems.Select(p => $"{p.Report}\n{p.Hint}"));
         MessageBox.Show(
-            "语音系统自检发现问题，所有提示语音（含试听）都不会发声：\n\n"
+            "语音系统自检发现问题：\n\n"
             + body + "\n\n"
             + "——按 Ctrl+C 复制本弹窗全部文字，原样发给开发者即可定位——\n"
             + VoiceDiagnostics(),

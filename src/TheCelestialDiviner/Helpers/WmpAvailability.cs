@@ -35,7 +35,8 @@ public static class WmpAvailability
     /// <summary>探测结果（进程内只探一次，Lazy 保证并发安全）。</summary>
     private static readonly Lazy<WmpStatus> StatusLazy = new(Detect);
 
-    /// <summary>WMP 是否可用（版本 ≥ 10 且 ActiveX 已注册）。false 时所有提示音（含试听）必然无声。</summary>
+    /// <summary>WMP 是否可用（版本 ≥ 10 且 ActiveX 已注册）。
+    /// 2.0.2 起只影响 m4a / aac / wma 兜底路径；mp3 / wav 由内置解码器播放，不查这里。</summary>
     public static bool Supported => StatusLazy.Value.Supported;
 
     /// <summary>展示用版本：「12」/「版本 9」/「未注册」/「缺失」/「未知」（诊断行用）。</summary>

@@ -188,8 +188,8 @@ public partial class VoiceSettingsWindow : Window
             "语音设置", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
-    /// <summary>刷新顶部警示条：音量为 0 / 媒体组件缺失 / 无输出设备 / 配套音频缺失 /
-    /// 自定义音频文件丢失 / 本次运行最近一条语音错误（无问题则隐藏）。</summary>
+    /// <summary>刷新顶部警示条：音量为 0 / 无输出设备 / 配套音频缺失 / 自定义音频文件丢失 /
+    /// m4a·aac·wma 遇到缺少 WMP 组件的系统 / 本次运行最近一条语音错误（无问题则隐藏）。</summary>
     private void UpdateWarnings()
     {
         var warning = _vm.VoiceSetupWarning(_editThemeIndex);

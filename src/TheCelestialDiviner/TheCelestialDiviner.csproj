@@ -17,8 +17,8 @@
     <!-- 管理员权限 + PerMonitorV2 DPI 声明 -->
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>
-    <Version>2.0.1</Version>
-    <FileVersion>2.0.1.0</FileVersion>
+    <Version>2.0.2</Version>
+    <FileVersion>2.0.2.0</FileVersion>
     <AssemblyTitle>衍天高手</AssemblyTitle>
     <Product>衍天高手 (The Celestial Diviner)</Product>
     <Description>键盘 / 鼠标连发工具（全局钩子 + SendInput，.NET Framework 4.8）</Description>
@@ -29,6 +29,10 @@
 
   <ItemGroup>
     <PackageReference Include="System.Text.Json" Version="8.0.5" />
+    <!-- 内置 MP3 解码（纯托管、MIT、netstandard2.0 无额外依赖）：提示音播放不再依赖
+         Windows Media Player / Media Foundation——N 版、移除过 WMP Legacy、Lite 精简系统
+         也能正常出声（见 Helpers/Audio/AudioDecoder）。WAV 由自解析 PCM 处理，无需依赖。 -->
+    <PackageReference Include="NLayer" Version="3.0.1" />
   </ItemGroup>
 
   <!-- NoticeService 公告远端检查（net48 不默认引用 in-box 的 HttpClient 程序集） -->
@@ -123,6 +127,17 @@
     <None Include="..\..\audio\*.*" Exclude="..\..\audio\README.md"
           Condition="Exists('..\..\audio')">
       <Link>%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+    </None>
+  </ItemGroup>
+
+  <!-- 第三方许可（MIT 要求随二进制分发）：NLayer（内置 MP3 解码）的许可全文，
+       随发布包放在 exe 同级。见 docs/third-party/NLayer-LICENSE.txt。 -->
+  <ItemGroup>
+    <None Include="..\..\docs\third-party\NLayer-LICENSE.txt">
+      <Link>NLayer-LICENSE.txt</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Visible>false</Visible>

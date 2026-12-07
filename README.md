@@ -245,17 +245,17 @@ DD 驱动虽由作者免费提供，但它是**闭源软件，我们无权将其
 **语音没有声音 / 点「试听」也没声音？**
 先看程序给出的错误码（试听失败会弹窗，按 Ctrl+C 可整体复制发来）：
 
-- **VC-08 / 「需要 Windows Media Player 版本 10 或更高版本」**：本程序的语音播放依赖
-  **Windows Media Player（旧版 / Legacy）**组件——WPF 播放器底层就是它（不是 Media Foundation）。
-  Windows N 版、在 Win11 上移除过「Windows Media Player Legacy」、Lite / 精简系统的机器会缺这个组件，
-  这时**所有**提示音（含「衍天高手启动」）都不会响，与主题 / 音频文件无关。装回组件并**重启**即恢复：
-  - Win11：「设置 → 系统 → 可选功能 → 添加功能」→ 搜索并安装「Windows Media Player Legacy」
-  - N 版 Windows：安装「媒体功能包」（Win11 在「系统 → 可选功能」，Win10 在「应用 → 可选功能」）
-  - 其他（Win10 等）：「控制面板 → 程序 → 启用或关闭 Windows 功能」→ 勾选「媒体功能」
-- **VC-06 / VC-07**：缺 Windows 媒体组件（同上，装「媒体功能包」）或没有可用的播放设备
-  （蓝牙耳机断开 / 默认设备被禁用时常见）
+- **先确认版本**：2.0.2 起 mp3 / wav 由**内置解码器**播放，完全不需要 Windows Media Player；
+  只有 m4a / aac / wma 仍走系统 WMP 组件。若你还在 2.0.x，升级后这类「系统缺 WMP」的机器
+  （N 版、Win11 移除过「Windows Media Player Legacy」、Lite / 精简系统）默认提示音就能直接出声
+- **VC-08 / 「需要 Windows Media Player 版本 10 或更高版本」**：说明当前这条语音是
+  **m4a / aac / wma** 格式，而系统缺 WMP 组件。**最省事：把音频转成 mp3 或 wav 后重新导入**；
+  也可以装回组件并重启：Win11「设置 → 系统 → 可选功能 → 添加功能」装「Windows Media Player Legacy」，
+  N 版装「媒体功能包」，其他系统「控制面板 → 程序 → 启用或关闭 Windows 功能 → 媒体功能」
+- **VC-07**：没有可用的播放设备（蓝牙耳机断开 / 默认设备被禁用时常见）
 - **VC-05**：提示语音音量为 0，点底栏音量图标调高
 - **VC-04**：音频文件缺失，把配套音频放回程序目录，或「语音设置 → 导入…」自选
+- **VC-02**：音频解码失败（文件损坏 / 格式不受支持），转成 mp3 / wav 后重新导入
 
 **升级会丢失配置吗？**
 不会。配置存于 `%APPDATA%\TheCelestialDiviner\config.json`（安装目录之外），
@@ -288,6 +288,9 @@ DD 驱动虽由作者免费提供，但它是**闭源软件，我们无权将其
 
 ### 其他
 
+- **NLayer** — [naudio/NLayer](https://github.com/naudio/NLayer)（MIT）：纯托管 MPEG 1 / 2
+  Layer I~III 解码器，随包 `NLayer.dll`（约 76 KB，无原生依赖）与 `NLayer-LICENSE.txt`（许可全文）。
+  提示音的 mp3 由它解码成 PCM 再交给 winmm 输出，**不再依赖 Windows Media Player**；wav 由自解析 PCM 处理
 - `7zr.exe` — [7-Zip](https://www.7-zip.org) 官方独立精简版（LGPL），用于解开 DD 官方 7z 包
 - 键帽视觉复刻自 [keyviz](https://github.com/mulaRahul/keyviz)（GPL-3.0）；
   可视化开关的 eye 图标来自 [lucide](https://lucide.dev)（ISC）
@@ -302,6 +305,8 @@ DD 驱动虽由作者免费提供，但它是**闭源软件，我们无权将其
 [ddxoft 官网](http://www.ddxoft.com/) 获取驱动（老版 `dd63330.dll` / `dd63330.sys`，
 或 2026-11 起的新版 `dd.71000.dll`）放入仓库 `drivers/` 目录
 （构建发布包时自动带入，详见 `drivers/README.md`）。
+
+发版流程（版本号步进、打包、双端 Release 与验证）见 [docs/发版规范.md](docs/发版规范.md)。
 
 发布包内附带的 `7zr.exe` 为 [7-Zip](https://www.7-zip.org) 官方独立精简版，
 基于 **LGPL** 许可随包分发（DD 驱动自动获取的解包工具，详见 `drivers/README.md`）。

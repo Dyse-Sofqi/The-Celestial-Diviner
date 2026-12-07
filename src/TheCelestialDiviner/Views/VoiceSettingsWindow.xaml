@@ -14,15 +14,18 @@
             <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Opacity="0.75" Margin="0,0,0,12"
                        Text="每个主题各绑定一套语音方案（默认主题 / 衍天高手 = 高松灯，莫问高手 = 墨提斯），
 切换方案档位时随主题整套切换；也可为各主题单独选择开启 / 关闭 / 方案切换提示音
-（支持 mp3 / wav / m4a / aac / wma）。编辑当前主题立即生效，编辑其他主题在切换到该主题时生效；导入的音频会复制到程序数据目录，原文件删除后仍可使用。"/>
+（支持 mp3 / wav / m4a / aac / wma；mp3 / wav 由内置解码器播放，不依赖 Windows Media Player，
+m4a / aac / wma 依赖系统 WMP 组件，缺组件时转成 mp3 / wav 即可）。编辑当前主题立即生效，
+编辑其他主题在切换到该主题时生效；导入的音频会复制到程序数据目录，原文件删除后仍可使用。"/>
             <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
                 <TextBlock Text="主题语音方案" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 <ComboBox x:Name="ThemePicker" Width="180" Height="26" Margin="10,0,0,0"
                           Style="{StaticResource RoundedComboStyle}"
                           ToolTip="选择要设置的主题：各主题的语音方案相互独立，随主题切换整套生效"/>
             </StackPanel>
-            <!-- 语音链路警示（默认隐藏）：音量为 0 / 主题配套音频缺失 / 已选的自定义音频文件丢失。
-                 这三类是“按键没声音、连试听都没声音”的全部常见原因，此前只在日志里留痕，
+            <!-- 语音链路警示（默认隐藏）：音量为 0 / 无输出设备 / 主题配套音频缺失 /
+                 已选的自定义音频文件丢失 / m4a·aac·wma 遇到缺少 WMP 组件的系统。
+                 这些是“按键没声音、连试听都没声音”的全部常见原因，此前只在日志里留痕，
                  用户端零反馈——点了没反应，也无从判断该怎么修。 -->
             <Border x:Name="WarnBar" DockPanel.Dock="Top" Visibility="Collapsed"
                     BorderBrush="{DynamicResource AccentGold}" BorderThickness="1"

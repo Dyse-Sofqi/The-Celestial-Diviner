@@ -14,14 +14,15 @@ public sealed record VoiceError(string Code, string Cue, string Detail, int HRes
     /// <summary>错误码 → 面向用户的解释与解决方向（弹窗正文用）。</summary>
     public string Hint => Code switch
     {
-        VoiceCodes.LoadFailed => "打开音频文件时出错：文件可能被占用、格式不受支持，或系统媒体组件异常。",
-        VoiceCodes.MediaFailed => "Windows 媒体组件解码失败：多为系统缺少媒体功能（N 版 / Lite 精简系统）或音频设备异常。",
+        VoiceCodes.LoadFailed => "打开音频文件时出错：文件可能被占用、路径无效或没有读取权限。",
+        VoiceCodes.MediaFailed => "音频解码失败：文件可能损坏、格式不受支持（建议转成 mp3 或 wav 再导入），"
+            + "或文件被其他程序占用。",
         VoiceCodes.WmpUnsupported => "系统缺少「Windows 媒体播放器（旧版）」组件，或版本低于 10"
-            + "——WPF 播放器靠它解码，所有提示音（含试听）都不会发声。装回组件并重启即可："
+            + "——m4a / aac / wma 这类语音靠它解码（mp3 / wav 由内置解码器播放，不受影响）。"
+            + "最省事的办法：把音频转成 mp3 或 wav 再导入。要装回组件（装好需重启）："
             + "Win11「设置 → 系统 → 可选功能 → 添加功能」搜索「Windows Media Player Legacy」；"
             + "N 版 Windows 在同一入口安装「媒体功能包」（Win10 为「应用 → 可选功能」）；"
-            + "其余可在「控制面板 → 程序 → 启用或关闭 Windows 功能」勾选「媒体功能」"
-            + "（Lite / 精简系统需先补回该组件）。",
+            + "其余可在「控制面板 → 程序 → 启用或关闭 Windows 功能」勾选「媒体功能」。",
         VoiceCodes.PlayFailed => "播放调用出错。",
         VoiceCodes.FileMissing => "音频文件不存在（配套文件被删 / 自定义文件丢失）。",
         VoiceCodes.VolumeZero => "提示语音音量为 0%，所有语音（含试听）都不会发声。",
@@ -61,7 +62,7 @@ public static class VoiceCodes
     /// <summary>装载失败：打开音频文件时同步抛异常（文件被占用 / URI 无效 / 系统组件缺失）。</summary>
     public const string LoadFailed = "VC-01";
 
-    /// <summary>媒体加载失败：MediaFailed 异步回调（解码 / 管线错误，HRESULT 为系统错误码）。</summary>
+    /// <summary>媒体加载失败：解码失败（内置解码器 / WMP 兜底都归这里，HRESULT 为底层错误码）。</summary>
     public const string MediaFailed = "VC-02";
 
     /// <summary>播放调用失败：Play 阶段抛异常。</summary>
@@ -73,7 +74,8 @@ public static class VoiceCodes
     /// <summary>提示语音音量为 0（试听被拦截）。</summary>
     public const string VolumeZero = "VC-05";
 
-    /// <summary>系统缺少 Media Foundation（WPF 播放器底层管线整体不可用；N 版 / 精简系统）。</summary>
+    /// <summary>系统缺少 Media Foundation（2.0.2 起内置解码不再依赖它，本码不再产生；
+    /// 保留旧码语义供历史反馈对照）。</summary>
     public const string MediaFoundationMissing = "VC-06";
 
     /// <summary>系统没有可用的音频输出设备。</summary>

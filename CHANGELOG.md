@@ -4,6 +4,30 @@
 下载安装包：[Gitee Releases](https://gitee.com/sofqi/The-Celestial-Diviner/releases/latest) ·
 [GitHub Releases](https://github.com/Dyse-Sofqi/The-Celestial-Diviner/releases)
 
+## v2.0.2 — 2026-12-07
+
+### 新增 · 内置音频引擎：mp3 / wav 不再依赖 Windows Media Player，缺组件的机器也能出声
+
+- **背景**：v2.0.1 已经能准确指认「系统缺 WMP 组件」（VC-08），但那类用户**依然没有声音**
+  ——WPF 播放器没有 WMP 就没有解码器。要么让用户装系统组件，要么给程序换引擎；本轮换引擎
+- **内置解码 + winmm 输出**：mp3 由 NLayer（MIT，纯托管，随包 76 KB，无原生依赖）解码；
+  wav 自解析 PCM（8 / 16 / 24 / 32-bit 整数与 32-bit float，含 WAVE_FORMAT_EXTENSIBLE），
+  统一交给 winmm `waveOut` 输出。整条链路**不经过 WMP / Media Foundation**——
+  Windows N 版、移除过「Windows Media Player Legacy」、Lite / 精简系统的机器，
+  默认提示音与导入的 mp3 / wav 都能正常出声
+- **音量与叠加语义不变**：音量改为软件增益（滑块 0~100% 精确生效，实测 50% 峰值正好是 100% 的一半）；
+  每个用途一路独立音频流、由系统混音——切换音与开关音照旧可叠加，连点重播会打断上一声
+- **WMP 只留兜底**：m4a / aac / wma 等内置解码器不覆盖的格式仍走 MediaPlayer；缺组件时
+  VC-08 的 Hint 直接建议「转成 mp3 / wav 再导入」，语音设置警示条也只在**当前主题真的用了
+  这些格式**时才提示，不再对 mp3 / wav 用户误报
+- **诊断线更新**：`媒体组件(MF) …` → `音频引擎 内置(mp3/wav)`；VC-06（Media Foundation 缺失）
+  随旧引擎退役、不再产生（保留旧码语义）；启动自检弹窗只报「无输出设备 VC-07」与
+  「本次运行真的发生过的 m4a 兜底失败 VC-08」
+- **顺带修**：WMP 兜底路径的 250ms 自动重试此前会因重开时重置计数而无限循环（坏文件每 250ms
+  重开一次），现在只重试一次；内置路径同步解码、装载失败即时上报（不再有异步失败丢事件）
+- 载入开销：默认主题 3 段音频同步解码约 25~45ms（只在首次装载，切主题同源不重解）
+- 配置版本（v22）不变、无迁移；新增 `NLayer.dll`（76 KB）与 `NLayer-LICENSE.txt`，发布包净增约 45 KB；README 鸣谢补 NLayer（MIT）
+
 ## v2.0.1 — 2026-12-07
 
 ### 修复 · 「衍天高手没有声音」根因定论：系统缺 Windows 媒体播放器，被误判成解码失败（VC-08）

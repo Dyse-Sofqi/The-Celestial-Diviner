@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
 using TheCelestialDiviner.Helpers;
+using TheCelestialDiviner.Helpers.Audio;
 using TheCelestialDiviner.Models;
 
 namespace TheCelestialDiviner.Services;
@@ -27,24 +28,27 @@ public enum SoundCue
 /// 以及内嵌的主题启动变体（衍天高手启动 / 莫问糕手启动，“成为衍天/莫问高手”激活时替代启动音）。
 /// 解析优先级：主题自定义（语音设置按主题选择，存于配置 ThemeSounds）> 主题配套音频 >
 /// 静音（配套文件缺失留痕——基础提示音已从程序分离，不再内嵌）；启动变体不可自定义，恒为内嵌资源。
-/// WPF MediaPlayer 的媒体管线不解析 pack://application 资源 URI——Open 会静默失败
-/// （HasAudio=false、不触发异常、Play 无声），故内嵌资源解包到临时目录以文件 URI 播放；
-/// 主题配套与自定义音频均为磁盘文件，直接以文件 URI 播放。
-/// 音量（0.0~1.0）在每次播放前应用，Play 异步非阻塞。
 /// <para>
-/// 装载策略（1.9.10 修复“成为莫问高手后启动音偶发永久静音”）：每个用途包一个 <see cref="Cue"/>，
-/// 同源且已就绪时**不重装**（切方案会整套 ApplyTheme，无谓的 Stop/Close/Open 会打断正在播放的
-/// 声音，且 MediaPlayer 复用同一实例在播放中被关闭后 WMP 会残留状态、下次 Open 报 0xC00D11B1
-/// 后再无声）；换源时换**全新 MediaPlayer 实例**；MediaFailed 自动重试一次，播放前再自愈一次。
+/// 播放引擎（2.0.2 起双路径，目标是**默认提示音不再依赖 Windows Media Player**）：
+/// ① **内置解码**：mp3 由 NLayer（纯托管）解码、wav 自解析 PCM，统一交给 winmm waveOut 输出。
+///    完全不经过 WMP / Media Foundation——N 版 Windows、移除过「Windows Media Player Legacy」、
+///    Lite / 精简系统也能正常出声（此前这类机器上「所有提示音都没声」，见 VC-08）。
+///    音量是软件增益（滑块精确生效）；每个用途一路独立音频流，系统混音，切换音与开关音仍可叠加。
+/// ② **WMP 兜底**：m4a / aac / wma 等内置解码器不覆盖的格式仍用 WPF <see cref="MediaPlayer"/>，
+///    只有这条路径依赖 WMP；缺组件时 VC-08 的 Hint 会直接建议「转成 mp3 / wav」。
+/// 内嵌资源仍解包到临时目录以文件 URI 装载（内置解码按文件路径打开；MediaPlayer 也不解析 pack://）。
 /// </para>
 /// <para>
-/// 失败上报（补齐“文件在、音量正常却无声”的最后一段静默路）：装载 / 媒体 / 播放三级失败
-/// 都带错误码（<see cref="VoiceError"/>，VC-01~03，媒体级再细分出 WMP 组件缺失 VC-08）对外上报——
+/// 装载策略：每个用途包一个 <see cref="Cue"/>；同源且已就绪时**不重装**（切方案会整套 ApplyTheme，
+/// 无谓重装会打断正在播放的声音）；换源重建播放器。内置路径同步解码、失败即时上报；
+/// WMP 路径保留 MediaFailed 自动重试一次 + 播放前自愈（1.9.10 的“偶发永久静音”修复）。
+/// </para>
+/// <para>
+/// 失败上报（补齐“文件在、音量正常却无声”的最后一段静默路）：装载 / 解码 / 播放三级失败
+/// 都带错误码（<see cref="VoiceError"/>，VC-01~03，WMP 兜底再细分 VC-08）对外上报——
 /// 试听失败 <see cref="PreviewFailed"/> 由语音设置窗口弹窗（用户主动操作，允许模态），
-/// 运行时失败 <see cref="CueFailed"/> 只进事件日志与警示条（游戏中弹模态窗会打断操作）；
-/// 系统侧的“必无声”问题（Media Foundation 缺失 / WMP 组件缺失 / 无输出设备）由
-/// <see cref="MediaFoundationAvailable"/>、<see cref="Helpers.WmpAvailability"/> 与 waveOut 设备数
-/// 在启动自检直接定责（VC-06 / VC-08 / VC-07）。
+/// 运行时失败 <see cref="CueFailed"/> 只进事件日志与警示条（游戏中弹模态窗会打断操作）。
+/// 2.0.2 起「必然无声」的系统侧问题只剩音量 0（VC-05）与没有输出设备（VC-07）。
 /// </para>
 /// </summary>
 public sealed class SoundCueService
@@ -138,17 +142,11 @@ public sealed class SoundCueService
         CueFailed?.Invoke(error);
     }
 
-    /// <summary>Media Foundation 存在性探测的缓存结果（进程内只探一次；Lazy 保证并发安全）。</summary>
-    private static readonly Lazy<bool> MFAvailableLazy = new(() =>
-    {
-        try { return NativeMethods.LoadLibrary("mfplat.dll") != IntPtr.Zero; }
-        catch { return true; }   // 探测本身出错按“可用”处理：宁可漏报，不误报挡住正常环境
-    });
-
-    /// <summary>Windows 媒体组件（Media Foundation）是否可用——WPF MediaPlayer 的底层管线。
-    /// N 版未装「媒体功能包」/ 精简系统缺失时为 false：此时所有语音（含试听）必然无声，
-    /// 启动自检直接弹窗写明（VC-06），不再让用户按「音量 / 文件缺失」方向白排查。</summary>
-    public static bool MediaFoundationAvailable => MFAvailableLazy.Value;
+    /// <summary>
+    /// 该用途当前是否走 WMP 兜底（m4a / aac / wma 等非 mp3 / wav 源）。语音设置据此提示
+    /// 「这几种格式才需要 WMP」；默认提示音（mp3 / wav）恒为 false。
+    /// </summary>
+    public bool IsWmpFallback(SoundCue cue) => Channel(cue).UsesWmpFallback;
 
     /// <summary>自定义语音目录：导入的音频复制到此处，配置只记录文件名。</summary>
     public static string SoundsDir => Path.Combine(
@@ -491,10 +489,8 @@ public sealed class SoundCueService
         try
         {
             if (cue.Source is null) return;   // 该用途静音中（配套 / 自定义文件缺失）：静默跳过，缺失原因装载时已留痕
-            cue.EnsureReady();               // 装载失败过（WMP 偶发）→ 就地重装，避免该用途此后永久静音
-            cue.Player.Position = TimeSpan.Zero; // 连续触发时从头重播
-            cue.Player.Volume = _volume;
-            cue.Player.Play();
+            cue.EnsureReady();                // 仅 WMP 兜底路径：装载失败过 → 就地重装，避免此后永久静音
+            cue.Play(_volume);                // 内置路径：从头播放；WMP 路径：Position 归零后 Play
         }
         catch (Exception ex)
         {
@@ -504,21 +500,25 @@ public sealed class SoundCueService
     }
 
     /// <summary>
-    /// 单个提示音通道：持有播放器与当前装载源。
-    /// 三条约束（均由 0xC00D11B1 静音问题倒推）：
+    /// 单个提示音通道：二选一的播放路径 + 当前装载源。
+    /// 内置路径（mp3 / wav）：同步解码成 PCM → <see cref="WaveOutPlayer"/>（winmm），不依赖 WMP；
+    /// WMP 路径（m4a / aac / wma 等）：保留 1.9.10 的三条约束 ——
     /// 1) 同源且已就绪 → 不重装（ApplyTheme 每次切方案都会整套调用，无谓重装会打断正在播放的声音）；
-    /// 2) 换源 → 换全新 MediaPlayer 实例（复用实例在播放中被 Stop/Close 后，WMP 内部会话残留，
+    /// 2) 换源 → 换全新 MediaPlayer 实例（复用实例在播放中被 Stop/Close 后 WMP 内部会话残留，
     ///    下次 Open 可能报 0xC00D11B1 且此后静默无声，只有重建实例才能恢复）；
     /// 3) 装载失败 → 250ms 后自动重试一次；播放前若仍处失败态再自愈一次。
-    /// 失败（VC-01 装载 / VC-02 媒体 / VC-03 播放 / VC-08 WMP 组件缺失）经 <see cref="_report"/> 上报：
+    /// 失败（VC-01 装载 / VC-02 解码 / VC-03 播放 / VC-08 WMP 组件缺失）经 <see cref="_report"/> 上报：
     /// null = 装载成功（兼作运行时错误的去重复位）。
     /// </summary>
     private sealed class Cue
     {
         private readonly string _label;
         private readonly Action<VoiceError?> _report;
-        private readonly bool _allowRetry;   // MediaFailed 后是否自动重试（试听不重试：失败即时弹窗，再点一次即手动重试，避免“弹窗说失败、声音却响”的矛盾）
-        private MediaPlayer _player = new();
+        private readonly bool _allowRetry;                // 仅 WMP 路径：MediaFailed 后是否自动重试（试听不重试）
+        private readonly WaveOutPlayer _output = new();   // 内置路径的独立音频流（每通道一路，系统混音）
+
+        private AudioClip? _clip;        // 内置解码结果（非 null = 本通道走内置路径）
+        private MediaPlayer? _player;    // WMP 兜底实例（仅非 mp3 / wav 源时创建）
         private int _retries;
 
         public Cue(string label, Action<VoiceError?> report, bool allowRetry = true)
@@ -526,18 +526,18 @@ public sealed class SoundCueService
             _label = label;
             _report = report;
             _allowRetry = allowRetry;
-            Attach();
         }
 
-        public MediaPlayer Player => _player;
+        /// <summary>当前装载源是否走 WMP 兜底（供语音设置提示「这几种格式才需要 WMP」）。</summary>
+        public bool UsesWmpFallback => _player is not null;
 
         /// <summary>当前装载源（null = 静音 / 未装载；Service.Play 据此跳过静音用途）。</summary>
-        internal Uri? Source { get; set; }
+        internal Uri? Source { get; private set; }
 
-        /// <summary>是否已成功装载并可播放（MediaOpened 置真，MediaFailed 置假）。</summary>
+        /// <summary>是否已成功装载并可播放（内置路径解码成功 / WMP 路径 MediaOpened）。</summary>
         private bool Ready { get; set; }
 
-        /// <summary>最近一次装载是否失败（供播放前自愈判断）。</summary>
+        /// <summary>最近一次装载是否失败（WMP 路径供播放前自愈判断）。</summary>
         private bool Failed { get; set; }
 
         /// <summary>装载（或保持）目标源：null = 释放并静音。</summary>
@@ -553,36 +553,89 @@ public sealed class SoundCueService
             Open(uri);
         }
 
-        /// <summary>播放前自愈：源还在但装载失败过（未静音用途），重新打开一次。</summary>
+        /// <summary>播放前自愈：仅 WMP 路径需要（源还在但异步装载失败过）。</summary>
         public void EnsureReady()
         {
-            if (Source is not null && Failed) Open(Source);
+            if (_player is not null && Failed && Source is { } uri) Open(uri);
+        }
+
+        /// <summary>从头播放：内置路径重建输出流；WMP 路径 Position 归零。异常交给 Service 上报 VC-03。</summary>
+        public void Play(double volume)
+        {
+            if (_clip is not null)
+            {
+                _output.Play(_clip, volume);
+                return;
+            }
+            if (_player is null) return;
+            _player.Position = TimeSpan.Zero;
+            _player.Volume = volume;
+            _player.Play();
         }
 
         /// <summary>释放媒体源并回到未装载状态（导入 / 删除自定义音频前调用）。</summary>
         public void Close()
         {
-            try
+            _output.Stop();
+            _clip = null;
+            if (_player is not null)
             {
-                _player.Stop();
-                _player.Close();
+                try
+                {
+                    _player.Stop();
+                    _player.Close();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"{_label}提示音释放失败。", ex);
+                }
+                Detach();
+                _player = null;
             }
-            catch (Exception ex)
-            {
-                Logger.Error($"{_label}提示音释放失败。", ex);
-            }
-            Detach();
             Source = null;
             Ready = false;
             Failed = false;
             _retries = 0;
         }
 
+        /// <summary>播放阶段失败（Service.Play 捕获后经此上报）。</summary>
+        public void Notify(string code, Exception ex) =>
+            _report(new VoiceError(code, $"{_label}·播放", ExceptionText.Describe(ex), ex.HResult));
+
         private void Open(Uri uri)
         {
             Close();
             Source = uri;
-            _player = new MediaPlayer();   // 每次换新实例：避免旧实例的 WMP 会话残留
+
+            // 内置解码：mp3 / wav 同步解码（几秒的提示音只需几毫秒），失败立即定责、不重试。
+            var path = uri.IsFile ? uri.LocalPath : null;
+            if (path is not null && AudioDecoder.IsBuiltInFormat(path))
+            {
+                try
+                {
+                    _clip = AudioDecoder.Decode(path);
+                    Ready = true;
+                    Failed = false;
+                    _report(null);   // 装载成功：清掉运行时错误的去重基准
+                }
+                catch (Exception ex)
+                {
+                    Failed = true;
+                    Logger.Error($"{_label}提示音解码失败。", ex);
+                    _report(new VoiceError(
+                        ex is IOException or UnauthorizedAccessException ? VoiceCodes.LoadFailed : VoiceCodes.MediaFailed,
+                        $"{_label}·解码", ExceptionText.Describe(ex), ex.HResult));
+                }
+                return;
+            }
+
+            OpenWmp(uri);
+        }
+
+        /// <summary>WMP 兜底装载（非 mp3 / wav 源）。每次换全新实例，避开复用实例的会话残留。</summary>
+        private void OpenWmp(Uri uri)
+        {
+            _player = new MediaPlayer();
             Attach();
             try
             {
@@ -597,18 +650,16 @@ public sealed class SoundCueService
             }
         }
 
-        /// <summary>播放阶段失败（Service.Play 捕获后经此上报）。</summary>
-        public void Notify(string code, Exception ex) =>
-            _report(new VoiceError(code, $"{_label}·播放", ExceptionText.Describe(ex), ex.HResult));
-
         private void Attach()
         {
+            if (_player is null) return;
             _player.MediaOpened += OnMediaOpened;
             _player.MediaFailed += OnMediaFailed;
         }
 
         private void Detach()
         {
+            if (_player is null) return;
             _player.MediaOpened -= OnMediaOpened;
             _player.MediaFailed -= OnMediaFailed;
         }
@@ -647,7 +698,15 @@ public sealed class SoundCueService
             timer.Tick += (_, _) =>
             {
                 timer.Stop();
-                if (!Ready && Failed && Source is not null && Source.Equals(uri)) Open(uri);
+                if (Ready || !Failed || Source is null || !Source.Equals(uri)) return;
+                // 不经过 Close()：保留 _retries，永久失败（坏文件等）不会变成每 250ms 无限重开
+                if (_player is not null)
+                {
+                    try { _player.Stop(); _player.Close(); } catch { /* 忽略 */ }
+                    Detach();
+                    _player = null;
+                }
+                OpenWmp(uri);
             };
             timer.Start();
         }

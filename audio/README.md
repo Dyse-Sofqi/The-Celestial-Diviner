@@ -4,6 +4,9 @@
 （与 `TheCelestialDiviner.exe` 同级），启动后在 **「语音设置」** 的下拉列表里即可选择：
 
 - 支持格式：`mp3` / `wav` / `m4a` / `aac` / `wma`（与「导入…」的过滤器一致）
+  - `mp3` / `wav` 由**内置解码器**播放（NLayer + winmm），**不需要 Windows Media Player**——
+    N 版 Windows、移除过 WMP Legacy、Lite 精简系统也能正常出声
+  - `m4a` / `aac` / `wma` 仍走系统 WMP 组件；缺组件的机器上建议先转成 `mp3` / `wav` 再导入
 - 选择某个候选音频 = 与手动「导入…」完全同效：复制到
   `%APPDATA%\TheCelestialDiviner\sounds\` 并立即生效，落盘后离线 / 重启仍生效
 - 文件本身**不内嵌进 exe**：用户可随时增删替换；删除文件后已导入的语音仍可用（已复制到语音目录）

@@ -230,7 +230,7 @@ public partial class MainWindow : Window
         // 驱动路线导引：等主窗渲染完再弹（Background 优先级），否则模态窗会压在一张白底主窗上。
         Dispatcher.BeginInvoke(new Action(() => _vm.RunDriverAdvisorOnce()),
             System.Windows.Threading.DispatcherPriority.Background);
-        // 语音系统启动自检弹窗（媒体组件缺失 / 无输出设备 → 弹一次带错误码的自检窗）：
+        // 语音系统启动自检弹窗（无输出设备 / 本次运行已发生的 m4a·wma 兜底失败 → 弹一次带错误码的自检窗）：
         // 同样等 Background 优先级，且排在驱动导引之后，两个模态窗不叠在同一帧。
         Dispatcher.BeginInvoke(new Action(() => _vm.ShowStartupVoiceDialogIfNeeded()),
             System.Windows.Threading.DispatcherPriority.Background);
