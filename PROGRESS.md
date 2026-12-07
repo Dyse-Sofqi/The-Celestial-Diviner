@@ -318,6 +318,72 @@
 - ⚠️ 边界：dll 物理缺失 / 目录只读救不了（照旧完整提示）；即使外部工具每次开机重铺缓存，
   自愈每轮自动跑，用户无感；Toggle 自环"按下被吞"是同源疾病未修（见坑 1 不变量 7）
 
+## 待发 v2.0.1 · 排查「衍天高手没有声音」——缺 WMP 组件被误判为解码失败（2026-12-07）
+
+- 📋 用户反馈：衍天高手没有声音（任何主题都不响）；附 v2.0.0 试听弹窗截图：
+  `[VC-02] 试听·媒体 · HRESULT 0x80131501 · InvalidWmpVersionException: 需要 Windows Media Player
+  版本 10 或更高版本。← COMException: MILAVERR_INVALIDWMPVERSION (HRESULT: 0x88980507)`，
+  同一行的诊断是「v2.0.0 · 默认主题 · 音量 100% · 输出设备 3 · 媒体组件 正常」
+- 🔍 定论：错误链与「媒体组件 正常」不矛盾——两者说的不是同一个组件。WPF 的 `MediaPlayer` /
+  `MediaElement` 是 **WMP（旧版 / Legacy）ActiveX 播放器**（`WMPlayer.OCX` → CLSID
+  `{6BF52A52-394A-11D3-B153-00C04F79FAA6}` → `wmp.dll`），**不是** Media Foundation；
+  系统没有 WMP 10+ 时任何 Open 都失败（0x88980507，[dotnet/wpf#10366](https://github.com/dotnet/wpf/issues/10366)）。
+  v2.0.0 自检只
+  `LoadLibrary("mfplat.dll")` → 误报「媒体组件 正常」，用户按音频文件 / 音量方向白排查；
+  VC-02 的 Hint 又把「缺媒体功能」与「解码失败」混成一句，指向同样不精确
+- 🎯 受影响机器（都缺 WMP 组件，mfplat 往往还在）：Windows N 版未装「媒体功能包」、
+  Win11 移除了「Windows Media Player Legacy」、Lite / 精简 ghost 系统删掉 WMP。
+  特征：**所有**提示音（含内嵌的「衍天高手启动」/「莫问糕手启动」与试听）都不响，
+  与主题 / 文件 / 音量 / 输出设备无关——这也是「衍天高手没有声音」这条反馈的真实含义
+- ✅ VC-08（新错误码；旧码语义不动）：`ClassifyMediaCode` 沿 InnerException 链认
+  `InvalidWmpVersionException` / HRESULT `0x88980507` / INVALIDWMPVERSION 文本 → VC-08。
+  ⚠️ 误伤排查：截图外层 HRESULT `0x80131501` 是 `SystemException` 基类值，
+  **不能**拿它当判据（任何 SystemException 都会中招，实测普通 SystemException 会被误判），
+  已改为只认 COM 层 `0x88980507` 与类型；VC-08 是确定性故障，不再走 250ms 自动重试。
+  Hint 指向装法：Win11「设置 → 系统 → 可选功能 → 添加功能」装 **Windows Media Player Legacy**；
+  N 版装「媒体功能包」（Win10 在「应用 → 可选功能」）；控制面板「媒体功能」同效。
+  顺带把 VC-06 的「可选功能」入口也按 Win10 / Win11 写准——同一台 N 版机器会同时报 VC-06 + VC-08，
+  两条提示里的路径不能各说各话
+- ✅ 自检口径统一：新增 `Helpers/WmpAvailability`（进程内 `Lazy` 只探一次）——
+  版本取 Active Setup 组件项 `{22D6F312-B0F6-11D0-94AB-0080C74C7E95}` 的 `Version`
+  （如 `12,0,10011,16384`），缺失退回 `wmp.dll` 的 `FileMajorPart`；要求 ≥ 10 **且**
+  ActiveX 已注册（ProgID `WMPlayer.OCX` 或 CLSID 的 `InProcServer32`）才算可用；
+  探测异常 / 两处都读不到按「可用」处理（宁可漏报，真失败仍由 VC-08 兜底——
+  不能让正常机器每次启动都弹窗）。接线四处：`LogVoiceDiagnostics`（`[VC-08]` + 判定依据）、
+  `VoiceSetupWarning`（警示条）、`ShowStartupVoiceDialogIfNeeded`（启动自检弹窗）、
+  `VoiceDiagnostics`（诊断行改为 `媒体组件(MF) … · WMP 12`，缺组件时 `WMP 缺失`）
+- ✅ 顺带修：`VoiceError` 记录类型的 `Equals` 把 `Time` 也算进去 → `_lastCueError` 去重
+  **恒不命中**（与注释「Time 不参与比较」不符，反复按开关会一直刷日志）；
+  新增 `SameAs`（Code/Cue/Detail/HResult）作为运行时去重基准
+- 🧪 验证（本机 Win10 19045 + WMP 12）：`dotnet build -c Release` 0 警告 0 错误；
+  反射调 `ClassifyMediaCode` 6 项断言全过——截图同款异常链（InvalidWmpVersionException
+  + 内层 COM 0x88980507）→ VC-08、裸 COMException 0x88980507 → VC-08、
+  无内层 InvalidWmpVersionException → VC-08、普通 SystemException(0x80131501) → VC-02、
+  FileNotFoundException → VC-02、null → VC-02；`WmpAvailability` 本机
+  `Supported=True / 「12」/ Active Setup 12,0,10011,16384 · WMPlayer.OCX 已注册`，
+  且真实 `MediaPlayer` 打开「高松灯启动.mp3」`MediaOpened`（探测与真实播放同向，
+  排除探测自身误报）；`SameAs` 4 项断言（忽略 Time / 区分 HResult / 空值安全 /
+  同时证明 `Equals` 确实把 Time 算进去）
+- ⚠️ 未做 / 待验证：本机没有「缺 WMP」环境，**失败路径靠异常链构造 + 微软文档口径走查**，
+  未在真机复现（不改注册表、不卸 WMP 组件）；受影响用户装回组件后的实测待回收
+- 📌 结论：这不是程序能「修好」的 bug——WPF 播放器没有 WMP 就没有解码器，装回组件才能出声；
+  程序能做的是**准确指认**（本轮）。中期要彻底摆脱该依赖需换播放引擎：Media Foundation /
+  WASAPI（工作量大、要实机验证），`SoundPlayer` 只支持 WAV、无音量控制且单通道会破坏
+  「切换音与开关音叠加」的既有语义——本轮不做，先让错误自解释
+- 🔁 复发排查关键字（日后同类反馈直接搜日志）：`语音自检 [VC-08]`、`WMP 缺失`、
+  `InvalidWmpVersionException`、`MILAVERR_INVALIDWMPVERSION`、`0x88980507`
+- 📦 csproj `Version` / `FileVersion` → **2.0.1 / 2.0.1.0**（配置版本 v22 不变，无迁移）；
+  CHANGELOG 首段 `## v2.0.1 — 2026-12-07`；`docs/release-notes/v2.0.1-release-notes.md`；
+  README「常见问题」新增语音排错（VC-04~08 速查 + WMP 组件装法）
+- 📦 `dist/TheCelestialDiviner-2.0.1-win64/` 21 项（含 `interception\` 三文件，**不含**闭源
+  DD 驱动，与 2.0.0 同构）；`dist/TheCelestialDiviner-2.0.1-win64.zip`：23 个文件条目 /
+  2,016,951 B，sha256 `e055624ff9d31f89cf9ce5e2865cf9aaab22b89a1e32f769f1f70fc2364b3023`；
+  exe `FileVersion = 2.0.1.0`、`ProductVersion = 2.0.1+efc7953…`（本次提交，提交后 publish）；
+  内嵌 CHANGELOG 首段 `## v2.0.1 — 2026-12-07` 与 `[VC-08]` 日志串已在包内 exe 中校验
+- ⏳ 未做：Gitee / GitHub Release 推送与双通道验证（本轮只做本地构建 + 包，未动远端）；
+  发布时按 2.0.0 流程跑 `gh-api-release.ps1` / `publish-gitee-release.sh`，
+  并验证 `releases/latest` 与附件 sha256
+
 ## 发版 v2.0.0（2026-11-28）
 
 - 🚀 两条用户反馈闭环：①「语音不生效，试听也没声音」（1.9.10 显式化后仍有机器侧静默路径）
