@@ -318,6 +318,60 @@
 - ⚠️ 边界：dll 物理缺失 / 目录只读救不了（照旧完整提示）；即使外部工具每次开机重铺缓存，
   自愈每轮自动跑，用户无感；Toggle 自环"按下被吞"是同源疾病未修（见坑 1 不变量 7）
 
+## 发版 v2.0.3 · 修复：意外重启后「键盘注入」被误退回普通模式（2026-12-12）
+
+- 📋 用户反馈：电脑**意外重启**（断电 / 死机）之后，「选项 → 键盘注入」自己从
+  「DD 驱动（物理级）」变成了「普通（SendInput）」，必须手动选回来
+- 🔍 根因一（主）：`DdCrashGuard` 的崩溃熔断把「会话标记残留」直接等同于「DD 崩了」。
+  `dd-session.txt` 只在 `DdDriverService.Shutdown()` 与 `App.SessionEnding` 删除，
+  断电 / 死机 / 长按电源 / 强杀 / 进程自身异常结束都留标记 → 下次启动判定熔断 →
+  `MainViewModel` 把 `_config.KeyboardMode = 0` **落盘**，永久变普通
+  - 关键是**标记路径完全没做蓝屏代码校验**：0x50 过滤只写在另一条（BugCheck 事件）路径上，
+    与 CHANGELOG「不误伤：只认 0x50」的说法自相矛盾（断电恰是文档自己列出的标记来源）
+  - 本机佐证：2026-10-25 00:37 只有 Kernel-Power **41**、**无** WER 1001 → 「意外重启」的
+    典型形态是 41 无 1001（非蓝屏），旧逻辑无法与 DD 崩溃区分
+- ✅ 修法（`DdCrashGuard`）：新增 `ReadLastShutdownEvidence()` 统一取证——
+  - 先查 WER 1001（终止代码权威来源，`Properties[0]` = `0x00000050` 字符串）
+  - 再查 Kernel-Power 41（`Properties[0]` = UInt32 BugcheckCode；**0 = 没蓝屏**，实测确认结构）
+  - 判定表：有蓝屏且 0x50 → 熔断；有蓝屏但非 0x50 → 不熔断；**无蓝屏（纯断电/死机/强杀）→ 不熔断**；
+    日志读不到 → 保守熔断并在 detail 里写明「无法排除 DD 异常」
+  - 「没有这条记录」与「读不到日志」用 `Readable` 区分（原来两者都退化成 null）
+  - 干净退出后的「延迟崩溃」路径（`ReadLastBlueScreen`）仍只认 WER 1001 + 12 小时窗口，
+    不看 41：41 的时间是开机时刻，跨开关机周期无法与本次运行对齐
+- 🔍 根因二（次，同时修）：意外重启后 DD 虚拟设备正被 PnP 重建、免费版在线认证要等网络就绪，
+  头十几秒 `DD_btn(0)` 必然失败；旧实现在 startup 分支置 `_ddAutoActivate = true` 后
+  **没有任何东西会去重试**（只等自动获取完成的回调，而驱动本来就在位、不会触发下载）——
+  用户看到的就是「重启后自己变普通」，且只能自己去菜单点
+  - 新增 `StartDdInitRetry` / `RetryDdInitAfterStartup`：每 3 秒重试、最多 5 次；
+    成功经 `KeyboardMode` 属性切回（同步模拟器 + 落盘 + 运行快照）；
+    用户中途手动选过其他模式（`_ddAutoActivate = false`）或熔断已接管（`_keyboardMode != 0`）即停；
+    Interception 在装时不自动切（那会从定时器里弹「是否卸载」模态窗），改为注释区提示
+- ✅ 端到端实测（2026-12-12 21:39，`--no-dd` 跑最终二进制）：注入「会话标记 + 上次运行 mode=3」
+  模拟断电重启，日志输出「最近一次非正常关机（…）没有蓝屏记录：断电 / 死机 / 长按电源，
+  与 DD 驱动无关」+「本次不熔断，DD 模式保持可用（最近一次非正常关机：10-25 00:37，
+  Kernel-Power 41）」，**无**「崩溃熔断：」行，`config.KeyboardMode` 保持 3 未被改写，
+  标记被消费一次（第二次启动不再重复判定）
+- ⚠️ 正例（0x50 仍然熔断）未跑：伪造 WER 1001 需要往系统日志写假事件，不做。该分支的判定
+  逻辑与旧版一致（1001 + 代码），只是取证入口换成统一的 `ReadLatestEvent`；
+  其 `Readable / Found` 分流与 41 结构已分别实测/复核
+- 📦 csproj → **2.0.3 / 2.0.3.0**（配置 v22 不变、无迁移）；CHANGELOG 首段
+  `## v2.0.3 — 2026-12-12`；新增 `docs/release-notes/v2.0.3-release-notes.md`
+- 📦 包：`dist/TheCelestialDiviner-2.0.3-win64/` **23 项**（22 文件 + `interception\` 三文件，
+  **不含**闭源 DD 驱动，结构同 2.0.2）；zip 25 个文件条目 / 26 条目（含顶层目录）/
+  **2,063,071 B**，sha256 `c7b3847563f97ca72c1fd8af20774f286635e36cc843db9d4fdc0f6c2d5744d7`；
+  exe `FileVersion = 2.0.3.0`、`ProductVersion = 2.0.3+febf152…`（发版提交，publish 时 HEAD）
+  - 打包含 `Compress-Archive`（**不用 `7zr.exe`**：随包的 7zr 是精简版，只认 .7z，读 zip 会报
+    "Cannot open the file as archive"）；解压回归验证中文音频名完好
+- ✅ 双端发版：附注标签 `v2.0.3`（tag 对象 `0b5ff93b…`）→ 发版提交 `febf152`
+  - **顺序**：先推 tag（只推 tag 不推 main）→ 双端建 Release 并上传附件 → 最后推 main，
+    彻底避开"CHANGELOG 先上线、直链 404"的窗口
+  - **Gitee Release**：id `1443474`，附件 id `4117919`、2,063,071 B；直链实测可下载且
+    sha256 与本地一致；`releases/latest` = `v2.0.3`
+  - **GitHub Release**：`v2.0.3`，asset `TheCelestialDiviner-2.0.3-win64.zip` 2,063,071 B、
+    `state=uploaded`、API digest `sha256:c7b38475…` 与本地一致；`releases/latest` = `v2.0.3`
+- ⚠️ 本机实测用的临时状态（`dd-session.txt` / `dd-last-run.txt` / `config.json`）已按备份还原，
+  exe 未在用户机器上做真实断电复现（无法制造断电）
+
 ## 发版 v2.0.2 · 换播放引擎：mp3 / wav 内置解码 + winmm，彻底不依赖 WMP（2026-12-07）
 
 - 📄 发版规范落地：新增 `docs/发版规范.md`——**每次发版只步进 0.0.1**（本版即 2.0.1 → 2.0.2），
