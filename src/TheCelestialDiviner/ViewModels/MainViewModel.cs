@@ -62,12 +62,14 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     private double _soundVolume = Constants.DefaultSoundVolume;
     private bool _globalVisualEnabled = true;          // 键位可视化总开关（默认开启；关闭时仅禁用显示，各键开关状态保留）
     private int _keyboardMode; // 键盘注入模式：0 普通 / 1 扫描码 / 2 消息
-    private bool _ddAutoActivate;   // DD 缺驱动自动回退后挂起：自动获取完成时升回 DD 模式（用户手动切换即取消）
+    private bool _ddAutoActivate;   // DD 就绪后自动升回挂起态（缺驱动 / 启动期初始化失败）：获取完成或重试成功即升回 DD，用户手动切换即取消
 
     /// <summary>本次启动因"崩溃熔断"把 DD 强制改回普通模式：用于在注释区给出可读说明。</summary>
     private bool _ddCrashFallback;
     private string? _ddFetchStatus;  // DD 驱动获取进度提示（注释区展示；null = 无进行中/刚结束的提示）
     private readonly System.Windows.Threading.DispatcherTimer _ddStatusTimer = new(); // 获取状态提示自动消退
+    private readonly System.Windows.Threading.DispatcherTimer _ddInitRetryTimer = new(); // 启动期 DD 初始化失败的有限重试（意外重启后 PnP 重建 / 认证待就绪）
+    private int _ddInitRetryLeft;   // 剩余自动重试次数
     // 语音错误会话记录：警示条呈现“本次运行最近一条”（运行时失败不弹窗，避免打断游戏）。
     private readonly List<VoiceError> _voiceErrors = new();
     private bool _startupVoiceDialogShown;   // 启动语音自检弹窗只弹一次（无输出设备 / 已发生的 m4a 兜底失败）
@@ -483,6 +485,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             {
                 _ddAutoActivate = true;
                 Logger.Warn($"DD 驱动未就绪，先以普通模式运行，待引导获取：{DdDriverService.LastError}");
+                StartDdInitRetry();   // 驱动文件在位但本次初始化失败：给几秒自动重试（见方法注释）
             }
         }
         else if (_keyboardMode == 4 && !InterceptionDriverService.EnsureReady())
@@ -511,6 +514,11 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             _ddStatusTimer.Stop();
             DdFetchStatus = null;
         };
+
+        // 启动期 DD 初始化失败的自动重试节拍（意外重启后虚拟设备 PnP 重建 / 在线认证待就绪，
+        // 头十几秒 DD_btn 必然失败；旧实现退回普通模式后就再也不试了，详见 StartDdInitRetry）。
+        _ddInitRetryTimer.Interval = TimeSpan.FromSeconds(3);
+        _ddInitRetryTimer.Tick += (_, _) => RetryDdInitAfterStartup();
 
         // 熔断提示：用户必须知道"为什么突然变回普通模式"，以及怎么把 DD 要回来，
         // 否则只会觉得程序坏了。AddLog 的 Logs 集合界面上没有绑定，必须同步写注释区。
@@ -605,6 +613,65 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         // 确认框关掉后原因仍留在注释区，便于对照着改文件。
         if (DdDriverService.LastError is { Length: > 0 } kept)
             FinishDdFetchStatus($"DD 驱动不可用：{kept}", 30);
+    }
+
+    /// <summary>
+    /// 启动期 DD 初始化失败后的有限次自动重试（每 3 秒一次，最多 5 次）。
+    ///
+    /// 为什么需要：意外重启 / 蓝屏重启之后，DD 的虚拟键盘设备正在被 PnP 重建、免费版在线
+    /// 认证也要等网络就绪，头十几秒里 `DD_btn(0)` 大概率失败。旧实现在这里直接退回普通模式
+    /// 就不再尝试，用户看到的就是「重启后键盘注入自己从 DD 变成普通」——而驱动其实一直好好的，
+    /// 只是错过了那个时间窗。只在「驱动文件在位 + 配置期望 DD + 用户没手动改过模式」时重试。
+    /// </summary>
+    private void StartDdInitRetry()
+    {
+        if (!DdDriverService.IsAvailable || DdDriverService.SuppressDriver)
+        {
+            // 驱动不在位（交给「获取 DD 驱动」引导）或 --no-dd 诊断模式：重试无意义。
+            return;
+        }
+        _ddInitRetryLeft = 5;
+        _ddInitRetryTimer.Stop();
+        _ddInitRetryTimer.Start();
+        Logger.Info($"DD 驱动文件在位但本次初始化失败：将在后台自动重试 {_ddInitRetryLeft} 次（每 3 秒一次）。");
+    }
+
+    /// <summary>重试节拍：成功即恢复 DD 模式（走 <see cref="KeyboardMode"/> 属性，同步模拟器 / 落盘 / 日志）。</summary>
+    private void RetryDdInitAfterStartup()
+    {
+        // 用户中途手动选了别的模式（setter 会清 _ddAutoActivate）或被崩溃熔断接管：不再自动升回 DD。
+        if (!_ddAutoActivate || _keyboardMode != 0)
+        {
+            _ddInitRetryTimer.Stop();
+            return;
+        }
+
+        if (DdDriverService.EnsureReady())
+        {
+            _ddInitRetryTimer.Stop();
+            _ddAutoActivate = false;
+            RefreshDdDriverState();
+            if (InterceptionDriverService.IsDriverPresent)
+            {
+                // 与 DD 在键盘栈上互斥：不自动切换（那会弹出「是否卸载 Interception」确认框），
+                // 把决定权留给用户，避免在后台定时器里弹模态窗。
+                Logger.Warn("启动期 DD 重试成功，但 Interception 驱动已安装（两者互斥）：保持普通模式，等用户处理。");
+                FinishDdFetchStatus("DD 驱动已就绪，但与已安装的 Interception 驱动互斥；请在「选项 → 键盘注入」里处理。", 25);
+                return;
+            }
+            Logger.Info("启动期 DD 重试成功：已自动恢复 DD 驱动模式。");
+            KeyboardMode = 3;
+            FinishDdFetchStatus("DD 驱动已就绪：已自动恢复 DD 驱动模式。", 10);
+            return;
+        }
+
+        if (--_ddInitRetryLeft > 0) return;
+
+        _ddInitRetryTimer.Stop();
+        _ddAutoActivate = false;
+        Logger.Warn($"启动期 DD 自动重试已用尽（{DdDriverService.LastError}）：本次以普通模式运行，"
+                    + "可在「选项 → 键盘注入」手动重试。");
+        FinishDdFetchStatus("DD 驱动暂不可用：本次以普通模式运行，可在「选项 → 键盘注入」手动重试。", 20);
     }
 
     /// <summary>

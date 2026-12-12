@@ -21,6 +21,12 @@ namespace TheCelestialDiviner.Services;
 ///
 /// 只看 0x50 这一种代码：DD 的已知缺陷是访问非法内核内存，其他蓝屏（显卡/内存/磁盘）
 /// 不该导致 DD 被熔断，否则会把用户往普通模式里白推一次。
+///
+/// **标记残留必须再过一道蓝屏取证**（2026-12-12 补）：标记只证明"进程没走完退出时序"，
+/// 断电、死机、长按电源键、强杀、进程自身异常结束都会留下它，**全都不关 DD 的事**。
+/// 早期实现把"标记在 + 上次是 DD"直接当熔断依据，导致用户家里意外重启一次，
+/// 键盘注入就被永久写成普通模式（`KeyboardMode = 0` 落盘），必须手动选回来。
+/// 现在两条路径统一走 <see cref="ReadLastShutdownEvidence"/>：没有蓝屏记录就不牵连 DD。
 /// </summary>
 public static class DdCrashGuard
 {
@@ -29,6 +35,18 @@ public static class DdCrashGuard
 
     /// <summary>BugCheck 代码：PAGE_FAULT_IN_NONPAGED_AREA。</summary>
     private const uint BugCheckPageFaultInNonPagedArea = 0x50;
+
+    /// <summary>WER 蓝屏报告（终止代码的权威来源）。</summary>
+    private const string BugCheckQuery =
+        "*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and (EventID=1001)]]";
+
+    /// <summary>
+    /// Kernel-Power 41：**只有**非正常关机才写，事件数据第一个字段是 BugcheckCode
+    /// （0 = 没蓝屏，即断电 / 死机 / 长按电源；非 0 = 蓝屏终止代码）。
+    /// 它记录的是"上次关机不干净"这件事本身，正好用来把断电和蓝屏分开。
+    /// </summary>
+    private const string UnexpectedShutdownQuery =
+        "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41)]]";
 
     /// <summary>蓝屏事件与本程序上次启动的最大关联间隔：超出即视为无关的另一次蓝屏。</summary>
     private static readonly TimeSpan BugCheckWindow = TimeSpan.FromHours(12);
@@ -143,30 +161,73 @@ public static class DdCrashGuard
                     Logger.Info("检测到 DD 会话标记残留，但上次运行不是 DD 模式，不触发熔断。");
                     return false;
                 }
-                detail = $"上次运行未正常结束（{lastRun.RunAt:MM-dd HH:mm} 启动，没走完退出流程）";
+
+                // 标记残留只证明「进程没走完退出时序」——断电、死机、长按电源键、任务管理器强杀、
+                // 进程自身异常结束、以及蓝屏都会留下它，**不等于 DD 崩了**。
+                // 早期实现把「标记在 + 上次是 DD」直接当熔断依据，于是用户家里意外重启一次，
+                // 键盘注入就被写成普通模式（KeyboardMode = 0 落盘）再也回不来。必须取蓝屏证据。
+                var evidence = ReadLastShutdownEvidence();
+
+                if (evidence.Kind == ShutdownEvidenceKind.Unavailable)
+                {
+                    // 日志读不到：既证明不了蓝屏，也排除不了。宁可熔断一次（用户随时可手动选回 DD），
+                    // 也不在真蓝屏之后继续自动往同一个坑里跳。
+                    detail = $"上次运行未正常结束（{lastRun.RunAt:MM-dd HH:mm} 启动），"
+                             + "且系统日志不可读、无法排除 DD 驱动异常";
+                    return true;
+                }
+
+                if (evidence.Kind != ShutdownEvidenceKind.BlueScreen)
+                {
+                    // 带上证据时间：它可能早于本次运行（那次关机跟我们无关，是程序被强杀 / 自己崩了），
+                    // 排查时不用再去翻事件查看器对时间。
+                    Logger.Warn("上次运行未正常结束，但没有蓝屏记录（断电 / 死机 / 强杀 / 进程自身异常结束）："
+                                + $"与 DD 驱动的已知缺陷无关，本次不熔断，DD 模式保持可用。"
+                                + $"（最近一次非正常关机：{evidence.When:MM-dd HH:mm}，{evidence.Source}）");
+                    return false;
+                }
+
+                // 蓝屏时刻必须晚于本次运行开始才算相关（Kernel-Power 41 记的是"下次开机"，
+                // 同样晚于 RunAt，这条判断对两种来源都成立）。
+                if (evidence.When < lastRun.RunAt.Value)
+                {
+                    Logger.Info($"上次运行未正常结束，但最近一次蓝屏（{evidence.When:MM-dd HH:mm}，"
+                                + $"{evidence.Source}）早于本次运行，与本程序无关，不牵连 DD。");
+                    return false;
+                }
+
+                if (!IsDdRelatedBugCheck(evidence.Code))
+                {
+                    // 显卡 / 内存 / 磁盘之类与本程序无关的蓝屏，不该把用户推回普通模式。
+                    Logger.Info($"上次运行后系统蓝屏过（终止代码 0x{evidence.Code:X}，{evidence.Source}），"
+                                + "不属于 DD 已知缺陷，不熔断。");
+                    return false;
+                }
+
+                detail = $"上次运行后系统蓝屏过（终止代码 0x{evidence.Code:X}，{evidence.Source}）";
                 return true;
             }
 
+            // 标记已撤（上次干净退出）。但驱动可能在进程退出几十秒后才崩——本项目的实际故障形态，
+            // 也是「刚打开就蓝」的真正成因：上一轮埋的雷在下一轮引爆。
             if (lastRun.RunAt is null || lastRun.Mode != DdKeyboardMode) return false;
 
-            var bugCheck = FindLatestBugCheck();
-            if (bugCheck is null) return false;
-
-            var when = bugCheck.Value.When;
-            if (when < lastRun.RunAt.Value || when > lastRun.RunAt.Value + BugCheckWindow)
+            var later = ReadLastBlueScreen();
+            if (later.Kind != ShutdownEvidenceKind.BlueScreen) return false;
+            if (later.When < lastRun.RunAt.Value || later.When > lastRun.RunAt.Value + BugCheckWindow)
             {
                 // 蓝屏早于我们启动（别的故障）或晚太多（与本程序无关），不牵连 DD。
                 return false;
             }
 
-            if (!IsDdRelatedBugCheck(bugCheck.Value.Code))
+            if (!IsDdRelatedBugCheck(later.Code))
             {
-                // 显卡 / 内存 / 磁盘之类与本程序无关的蓝屏，不该把用户推回普通模式。
-                Logger.Info($"上次运行后系统蓝屏过，但终止代码 0x{bugCheck.Value.Code:X} 不属于 DD 已知缺陷，不熔断。");
+                Logger.Info($"上次运行后系统蓝屏过（终止代码 0x{later.Code:X}，{later.Source}），"
+                            + "不属于 DD 已知缺陷，不熔断。");
                 return false;
             }
 
-            detail = $"上次运行后系统蓝屏过（{when:MM-dd HH:mm}，终止代码 0x{bugCheck.Value.Code:X}）";
+            detail = $"上次运行后系统蓝屏过（终止代码 0x{later.Code:X}，{later.Source}）";
             return true;
         }
         catch (Exception ex)
@@ -199,33 +260,135 @@ public static class DdCrashGuard
         }
     }
 
+    /// <summary>非正常关机的取证结论。</summary>
+    private enum ShutdownEvidenceKind
+    {
+        /// <summary>没有任何非正常关机记录（强杀 / 进程自身异常结束之后正常关机也落在这里）。</summary>
+        None,
+
+        /// <summary>系统日志读不到：证明不了蓝屏，也排除不了——调用方按最保守处理。</summary>
+        Unavailable,
+
+        /// <summary>非正常关机，但**没有蓝屏**（断电 / 死机 / 长按电源键）。</summary>
+        NoBlueScreen,
+
+        /// <summary>蓝屏（<see cref="ShutdownEvidence.Code"/> = 终止代码）。</summary>
+        BlueScreen
+    }
+
+    /// <summary>一次关机取证的结果：怎么结束的、什么时候、终止代码是多少。</summary>
+    private readonly struct ShutdownEvidence
+    {
+        private ShutdownEvidence(ShutdownEvidenceKind kind, DateTime when, uint code, string source)
+        {
+            Kind = kind;
+            When = when;
+            Code = code;
+            Source = source;
+        }
+
+        public ShutdownEvidenceKind Kind { get; }
+
+        /// <summary>事件时间。WER 1001 是崩溃时刻；Kernel-Power 41 是**下次开机**时刻。</summary>
+        public DateTime When { get; }
+
+        /// <summary>终止代码（仅 <see cref="ShutdownEvidenceKind.BlueScreen"/> 有意义）。</summary>
+        public uint Code { get; }
+
+        /// <summary>证据来源（写日志用）。</summary>
+        public string Source { get; }
+
+        public static ShutdownEvidence None { get; } =
+            new(ShutdownEvidenceKind.None, default, 0, "");
+
+        public static ShutdownEvidence Unavailable { get; } =
+            new(ShutdownEvidenceKind.Unavailable, default, 0, "");
+
+        public static ShutdownEvidence NoBlueScreen(DateTime when, string source) =>
+            new(ShutdownEvidenceKind.NoBlueScreen, when, 0, source);
+
+        public static ShutdownEvidence BlueScreen(DateTime when, uint code, string source) =>
+            new(ShutdownEvidenceKind.BlueScreen, when, code, source);
+    }
+
     /// <summary>
-    /// 读取最近一次蓝屏（WER-SystemErrorReporting 事件 1001）的时间与终止代码。
-    /// 只取最新一条（ReverseDirection），走系统日志索引查询，耗时在毫秒级。
+    /// 只取 WER 1001（干净退出后的「延迟崩溃」判定用）。这条路径不看 Kernel-Power 41：
+    /// 41 记的是"开机时刻"，跨多个开关机周期时无法与本次运行精确对齐，
+    /// 而 1001 的时间就是崩溃时刻，12 小时窗口才对得上。读不到日志按"没有证据"处理（不熔断）。
     /// </summary>
-    private static (DateTime When, uint Code)? FindLatestBugCheck()
+    private static ShutdownEvidence ReadLastBlueScreen()
+    {
+        var bugCheck = ReadLatestEvent(BugCheckQuery, "WER 1001");
+        if (!bugCheck.Found) return ShutdownEvidence.None;
+        Logger.Info($"最近一次蓝屏记录：{bugCheck.When:yyyy-MM-dd HH:mm:ss}，"
+                    + $"终止代码 0x{bugCheck.Code:X}。");
+        return ShutdownEvidence.BlueScreen(bugCheck.When, bugCheck.Code, bugCheck.Source);
+    }
+
+    /// <summary>
+    /// 取证「上一次系统是怎么结束的」：先查 WER 1001（终止代码的权威来源），
+    /// 再查 Kernel-Power 41（只有非正常关机才写；BugcheckCode == 0 = 没蓝屏）。
+    /// 41 的关键作用是把「蓝屏」和「纯断电 / 死机 / 长按电源」分开——后者同样会留下
+    /// 会话标记，但跟 DD 驱动毫无关系，不该熔断。
+    /// </summary>
+    private static ShutdownEvidence ReadLastShutdownEvidence()
+    {
+        var bugCheck = ReadLatestEvent(BugCheckQuery, "WER 1001");
+        if (bugCheck.Found)
+        {
+            Logger.Info($"最近一次蓝屏记录：{bugCheck.When:yyyy-MM-dd HH:mm:ss}，"
+                        + $"终止代码 0x{bugCheck.Code:X}。");
+            return ShutdownEvidence.BlueScreen(bugCheck.When, bugCheck.Code, bugCheck.Source);
+        }
+
+        var shutdown = ReadLatestEvent(UnexpectedShutdownQuery, "Kernel-Power 41");
+        if (shutdown.Found)
+        {
+            if (shutdown.Code == 0)
+            {
+                Logger.Info($"最近一次非正常关机（{shutdown.When:yyyy-MM-dd HH:mm:ss}）没有蓝屏记录："
+                            + "断电 / 死机 / 长按电源，与 DD 驱动无关。");
+                return ShutdownEvidence.NoBlueScreen(shutdown.When, shutdown.Source);
+            }
+            Logger.Info($"最近一次非正常关机（{shutdown.When:yyyy-MM-dd HH:mm:ss}）伴随蓝屏，"
+                        + $"终止代码 0x{shutdown.Code:X}（Kernel-Power 41 记录）。");
+            return ShutdownEvidence.BlueScreen(shutdown.When, shutdown.Code, shutdown.Source);
+        }
+
+        // 「没有这条记录」和「读不到日志」必须分开：前者是清白证据，后者不能当清白。
+        return bugCheck.Readable && shutdown.Readable
+            ? ShutdownEvidence.None
+            : ShutdownEvidence.Unavailable;
+    }
+
+    /// <summary>
+    /// 读取最后一条匹配事件（ReverseDirection，走系统日志索引，耗时毫秒级）。
+    /// <c>Readable = false</c> 表示日志读不到（被清理 / 无权限），调用方必须与
+    /// 「没有这条记录」区别对待。
+    /// </summary>
+    private static (bool Readable, bool Found, DateTime When, uint Code, string Source)
+        ReadLatestEvent(string xpath, string source)
     {
         try
         {
-            var query = new EventLogQuery("System", PathType.LogName,
-                "*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and (EventID=1001)]]")
-            {
-                ReverseDirection = true
-            };
+            var query = new EventLogQuery("System", PathType.LogName, xpath) { ReverseDirection = true };
             using var reader = new EventLogReader(query);
             var record = reader.ReadEvent();
-            if (record is null) return null;
-            if (record.TimeCreated is null) return null;
-
-            var code = ExtractBugCheckCode(record);
-            Logger.Info($"最近一次蓝屏记录：{record.TimeCreated:yyyy-MM-dd HH:mm:ss}，终止代码 0x{code:X}。");
-            return (record.TimeCreated.Value, code);
+            if (record is null) return (true, false, default, 0, source);
+            try
+            {
+                if (record.TimeCreated is null) return (true, false, default, 0, source);
+                return (true, true, record.TimeCreated.Value, ExtractBugCheckCode(record), source);
+            }
+            finally
+            {
+                record.Dispose();
+            }
         }
         catch (Exception ex)
         {
-            // 日志被清理 / 无权限读取：当作没有证据，不熔断。
-            Logger.Warn($"查询蓝屏事件失败（崩溃熔断跳过事件判定）：{ex.Message}");
-            return null;
+            Logger.Warn($"读取系统日志「{source}」失败（{ex.Message}）：本次熔断判定缺少这项证据。");
+            return (false, false, default, 0, source);
         }
     }
 
